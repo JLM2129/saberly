@@ -1,6 +1,18 @@
 import re
 import json
+
+from apps.preguntas.models import Pregunta
+
 from .ai_provider import create_client, get_api_key, get_model_name
+
+
+class AIProviderGenerationError(Exception):
+    """The configured AI provider could not generate a response."""
+
+
+class InvalidAIProviderResponseError(Exception):
+    """The AI provider returned an unusable response."""
+
 
 class TutorAI:
     _instance = None
@@ -243,7 +255,12 @@ Reglas:
         Genera una pregunta de opción múltiple adaptativa e inteligente con su respectiva pista,
         ejemplo similar resuelto y explicación detallada, utilizando Gemma 4.
         """
-        self._ensure_client()
+        try:
+            self._ensure_client()
+        except Exception as exc:
+            raise AIProviderGenerationError(
+                'No fue posible inicializar el proveedor de IA.'
+            ) from exc
         
         tipo_error_context = ""
         if tipo_error_frecuente:
@@ -280,23 +297,29 @@ Devuelve únicamente un objeto JSON con la siguiente estructura (no agregues tex
                 model=self.model_name,
                 contents=prompt
             )
-            return self._extract_json(response.text.strip())
-        except Exception as e:
-            print(f"Error generando pregunta de entrenamiento con Gemma: {str(e)}")
-            # Fallback local en caso de error de la API
-            return {
-                "enunciado": f"Pregunta de refuerzo sobre {debilidad} (Modo Local). ¿Cuál de las siguientes describe mejor la aplicación del concepto en un problema ICFES?",
-                "dificultad": dificultad,
-                "opciones": [
-                    {"texto": f"La opción correcta que resuelve la debilidad sobre {debilidad}.", "es_correcta": True},
-                    {"texto": "Opción de error común conceptual.", "es_correcta": False},
-                    {"texto": "Opción de error procedimental.", "es_correcta": False},
-                    {"texto": "Opción por lectura descuidada.", "es_correcta": False}
-                ],
-                "pista": f"Recuerda que en {debilidad} debes relacionar adecuadamente las variables o la regla principal.",
-                "ejemplo": f"### Problema Similar de {debilidad}\nSi 2 variables son proporcionales y una se duplica, ¿qué pasa con la otra?\n\n### Solución paso a paso\nMultiplica la segunda por 2. Por tanto, también se duplica.",
-                "explicacion": f"Explicación local: La definición formal del concepto {debilidad} requiere que se cumplan las propiedades mostradas en la opción correcta."
-            }
+        except Exception as exc:
+            raise AIProviderGenerationError(
+                'El proveedor de IA no pudo generar la pregunta.'
+            ) from exc
+
+        try:
+            response_text = response.text
+        except AttributeError as exc:
+            raise InvalidAIProviderResponseError(
+                'La respuesta del proveedor no contiene texto.'
+            ) from exc
+
+        if not isinstance(response_text, str) or not response_text.strip():
+            raise InvalidAIProviderResponseError(
+                'La respuesta del proveedor está vacía o no es textual.'
+            )
+
+        datos = self._extract_json(response_text.strip())
+        if not isinstance(datos, dict) or 'error' in datos:
+            raise InvalidAIProviderResponseError(
+                'La respuesta del proveedor no contiene un objeto JSON válido.'
+            )
+        return datos
 
     @staticmethod
     def validar_pregunta_entrenamiento(datos):
@@ -304,19 +327,44 @@ Devuelve únicamente un objeto JSON con la siguiente estructura (no agregues tex
             raise ValueError("La IA no devolvió un objeto JSON válido")
 
         required_text = ['enunciado', 'pista', 'ejemplo', 'explicacion']
-        if any(not isinstance(datos.get(field), str) or not datos[field].strip() for field in required_text):
+        if any(
+            not isinstance(datos.get(field), str) or not datos[field].strip()
+            for field in required_text
+        ):
             raise ValueError("La pregunta IA no contiene todos los textos requeridos")
+
+        allowed_difficulties = {
+            value for value, _ in Pregunta.DIFICULTAD_CHOICES
+        }
+        dificultad = datos.get('dificultad')
+        if not isinstance(dificultad, str) or dificultad not in allowed_difficulties:
+            raise ValueError("La pregunta IA debe tener una dificultad válida")
 
         opciones = datos.get('opciones')
         if not isinstance(opciones, list) or len(opciones) != 4:
             raise ValueError("La pregunta IA debe contener exactamente cuatro opciones")
 
-        correctas = [opcion for opcion in opciones if isinstance(opcion, dict) and opcion.get('es_correcta') is True]
-        if len(correctas) != 1 or any(
-            not isinstance(opcion, dict) or not isinstance(opcion.get('texto'), str) or not opcion['texto'].strip()
-            for opcion in opciones
-        ):
-            raise ValueError("La pregunta IA debe tener cuatro opciones válidas y una sola respuesta correcta")
+        normalized_texts = []
+        correct_count = 0
+        for opcion in opciones:
+            if not isinstance(opcion, dict):
+                raise ValueError("Cada opción IA debe ser un objeto")
+            if 'es_correcta' not in opcion or type(opcion['es_correcta']) is not bool:
+                raise ValueError("Cada opción IA debe indicar es_correcta como booleano")
+
+            texto = opcion.get('texto')
+            if not isinstance(texto, str) or not texto.strip():
+                raise ValueError("Cada opción IA debe tener un texto no vacío")
+
+            normalized_text = ' '.join(texto.split()).casefold()
+            if normalized_text in normalized_texts:
+                raise ValueError("Las opciones IA no pueden estar duplicadas")
+            normalized_texts.append(normalized_text)
+
+            if opcion['es_correcta']:
+                correct_count += 1
+
+        if correct_count != 1:
+            raise ValueError("La pregunta IA debe tener exactamente una respuesta correcta")
 
         return datos
-

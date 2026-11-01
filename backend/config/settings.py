@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     'apps.estadisticas',
     'apps.juegos',
     'apps.tutor',
+    'apps.student_model',
 ]
 
 MIDDLEWARE = [

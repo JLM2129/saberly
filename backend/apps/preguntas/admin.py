@@ -15,7 +15,10 @@ from .models import (
 class OpcionRespuestaInline(admin.TabularInline):
     model = OpcionRespuesta
     extra = 4
-    fields = ['texto', 'es_correcta', 'orden']
+    fields = [
+        'texto', 'es_correcta', 'orden', 'diagnostic_error_type',
+        'diagnostic_mapping_validated', 'diagnostic_rationale',
+    ]
 
 class OpcionRespuestaIAInline(admin.TabularInline):
     model = OpcionRespuestaIA
@@ -64,11 +67,54 @@ class PreguntaAdmin(admin.ModelAdmin):
         return obj.enunciado[:75] + '...' if len(obj.enunciado) > 75 else obj.enunciado
     enunciado_corto.short_description = 'Enunciado'
 
+    def save_formset(self, request, form, formset, change):
+        instances = formset.save(commit=False)
+        for deleted_object in formset.deleted_objects:
+            deleted_object.delete()
+
+        for instance in instances:
+            if isinstance(instance, OpcionRespuesta) and instance.diagnostic_mapping_validated:
+                previous = OpcionRespuesta.objects.filter(pk=instance.pk).values(
+                    'diagnostic_mapping_validated',
+                ).first()
+                if not previous or not previous['diagnostic_mapping_validated']:
+                    instance.validate_diagnostic_mapping(request.user)
+            instance.save()
+
+        formset.save_m2m()
+
 @admin.register(OpcionRespuesta)
 class OpcionRespuestaAdmin(admin.ModelAdmin):
-    list_display = ['id', 'pregunta_id', 'texto_corto', 'es_correcta', 'orden']
-    list_filter = ['es_correcta']
+    list_display = [
+        'id', 'pregunta_id', 'texto_corto', 'es_correcta', 'orden',
+        'diagnostic_error_type', 'diagnostic_mapping_validated',
+    ]
+    list_filter = ['es_correcta', 'diagnostic_mapping_validated', 'diagnostic_error_type']
+    fields = [
+        'pregunta', 'texto', 'es_correcta', 'orden', 'diagnostic_error_type',
+        'diagnostic_mapping_validated', 'diagnostic_rationale',
+    ]
     search_fields = ['texto', 'pregunta__enunciado']
+
+    def save_model(self, request, obj, form, change):
+        previous = OpcionRespuesta.objects.filter(pk=obj.pk).values(
+            'diagnostic_mapping_validated',
+        ).first() if change else None
+        if obj.diagnostic_mapping_validated and (
+            not previous or not previous['diagnostic_mapping_validated']
+        ):
+            obj.validate_diagnostic_mapping(request.user)
+        super().save_model(request, obj, form, change)
+
+    def save_model(self, request, obj, form, change):
+        previous = OpcionRespuesta.objects.filter(pk=obj.pk).values(
+            'diagnostic_mapping_validated',
+        ).first() if change else None
+        if obj.diagnostic_mapping_validated and (
+            not previous or not previous['diagnostic_mapping_validated']
+        ):
+            obj.validate_diagnostic_mapping(request.user)
+        super().save_model(request, obj, form, change)
     
     def texto_corto(self, obj):
         return obj.texto[:50] + '...' if len(obj.texto) > 50 else obj.texto

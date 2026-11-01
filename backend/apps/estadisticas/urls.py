@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 from .views import (
     ResumenEstadisticasView,
     DocenteDashboardGeneralView,
@@ -14,6 +14,7 @@ from .views import (
 urlpatterns = [
     # MVP original endpoint
     path('', ResumenEstadisticasView.as_view(), name='estadisticas-resumen'),
+    path('student-model/', include('apps.student_model.urls')),
     
     # Endpoints para Docentes / Instituciones (Multi-Tenant)
     path('docente/dashboard-general/', DocenteDashboardGeneralView.as_view(), name='docente-dashboard-general'),

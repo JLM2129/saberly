@@ -24,7 +24,11 @@ from apps.simulacros.models import DetalleSimulacro
 from django.db.models import Count
 from django.db import transaction
 from django.utils import timezone
-from .ai_service import TutorAI
+from .ai_service import (
+    AIProviderGenerationError,
+    InvalidAIProviderResponseError,
+    TutorAI,
+)
 from .flashcard_service import FlashcardService
 from .throttles import TutorAIThrottle
 import logging
@@ -346,13 +350,7 @@ class IniciarEntrenamientoView(APIView):
             if not sesion:
                 return Response({"error": "La sesión de entrenamiento no existe o ya terminó"}, status=status.HTTP_404_NOT_FOUND)
         else:
-            sesion = SesionEntrenamiento.objects.create(
-                usuario=usuario,
-                debilidad=debilidad_nombre,
-                area=progreso.area,
-                nivel_inicial='facil',
-                nivel_actual='facil',
-            )
+            sesion = None
             
         # Determinar dificultad en base a su nivel de precisión
         precision = progreso.precision_reciente
@@ -374,52 +372,116 @@ class IniciarEntrenamientoView(APIView):
         # Usar TutorAI con Gemma 4 para generar la pregunta interactiva adaptada
         try:
             tutor_ai = TutorAI.get_instance()
-            datos_pregunta = tutor_ai.validar_pregunta_entrenamiento(
-                tutor_ai.generar_pregunta_entrenamiento(
-                    debilidad=debilidad_nombre,
-                    dificultad=dificultad,
-                    tipo_error_frecuente=tipo_error_frecuente
-                )
+            datos_generados = tutor_ai.generar_pregunta_entrenamiento(
+                debilidad=debilidad_nombre,
+                dificultad=dificultad,
+                tipo_error_frecuente=tipo_error_frecuente
             )
-            
-            # Guardar PreguntaIA en la base de datos
-            pregunta_ia = PreguntaIA.objects.create(
-                usuario=usuario,
-                sesion=sesion,
-                debilidad_objetivo=debilidad_nombre,
-                area=progreso.area,
-                enunciado=datos_pregunta.get('enunciado', 'Pregunta sin enunciado'),
-                dificultad=datos_pregunta.get('dificultad', dificultad),
-                pista=datos_pregunta.get('pista', ''),
-                ejemplo=datos_pregunta.get('ejemplo', ''),
-                explicacion=datos_pregunta.get('explicacion', '')
+        except AIProviderGenerationError:
+            return Response(
+                {
+                    "error": "No se pudo conectar con el servicio de generación. Inténtalo de nuevo.",
+                    "code": "ai_provider_unavailable",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-            
-            # Crear las opciones de respuesta
-            opciones_list = datos_pregunta.get('opciones', [])
-            for opt in opciones_list:
-                OpcionRespuestaIA.objects.create(
-                    pregunta_ia=pregunta_ia,
-                    texto=opt.get('texto', ''),
-                    es_correcta=opt.get('es_correcta', False)
-                )
+        except InvalidAIProviderResponseError:
+            return Response(
+                {
+                    "error": "El servicio de generación devolvió una respuesta inválida. Inténtalo de nuevo.",
+                    "code": "ai_provider_invalid_response",
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except Exception:
+            logger.exception("Error inesperado durante la generación del ejercicio")
+            return Response(
+                {
+                    "error": "Ocurrió un error interno al generar el ejercicio.",
+                    "code": "internal_generation_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-            sesion.preguntas_generadas += 1
-            sesion.nivel_actual = dificultad
-            sesion.save(update_fields=['preguntas_generadas', 'nivel_actual'])
-                
-            # Serializar la pregunta de forma "ciega" (sin revelar cuál es la correcta ni la explicación completa)
-            serializer = PreguntaIABlindSerializer(pregunta_ia)
-            response_data = dict(serializer.data)
-            response_data.update({
-                'sesion_id': sesion.id,
-                'intentos_maximos': 3,
-            })
-            return Response(response_data, status=status.HTTP_201_CREATED)
-            
-        except Exception as e:
-            logger.error(f"Error iniciando entrenamiento: {str(e)}")
-            return Response({"error": "No se pudo generar el ejercicio con la IA en este momento"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        try:
+            datos_pregunta = tutor_ai.validar_pregunta_entrenamiento(datos_generados)
+        except ValueError:
+            return Response(
+                {
+                    "error": "El servicio de generación devolvió una pregunta incompleta o inválida.",
+                    "code": "ai_provider_invalid_response",
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        session_not_available = False
+        try:
+            with transaction.atomic():
+                if sesion is None:
+                    sesion = SesionEntrenamiento.objects.create(
+                        usuario=usuario,
+                        debilidad=debilidad_nombre,
+                        area=progreso.area,
+                        nivel_inicial='facil',
+                        nivel_actual='facil',
+                    )
+                else:
+                    sesion = SesionEntrenamiento.objects.select_for_update().filter(
+                        id=sesion.id,
+                        usuario=usuario,
+                        debilidad=debilidad_nombre,
+                        estado='activa',
+                    ).first()
+                    if sesion is None:
+                        session_not_available = True
+
+                if not session_not_available:
+                    pregunta_ia = PreguntaIA.objects.create(
+                        usuario=usuario,
+                        sesion=sesion,
+                        debilidad_objetivo=debilidad_nombre,
+                        area=progreso.area,
+                        enunciado=datos_pregunta['enunciado'],
+                        dificultad=datos_pregunta['dificultad'],
+                        pista=datos_pregunta['pista'],
+                        ejemplo=datos_pregunta['ejemplo'],
+                        explicacion=datos_pregunta['explicacion'],
+                    )
+
+                    for opt in datos_pregunta['opciones']:
+                        OpcionRespuestaIA.objects.create(
+                            pregunta_ia=pregunta_ia,
+                            texto=opt['texto'],
+                            es_correcta=opt['es_correcta'],
+                        )
+
+                    sesion.preguntas_generadas += 1
+                    sesion.nivel_actual = dificultad
+                    sesion.save(update_fields=['preguntas_generadas', 'nivel_actual'])
+
+                    serializer = PreguntaIABlindSerializer(pregunta_ia)
+                    response_data = dict(serializer.data)
+                    response_data.update({
+                        'sesion_id': sesion.id,
+                        'intentos_maximos': 3,
+                    })
+        except Exception:
+            logger.exception("Error persistiendo pregunta de entrenamiento")
+            return Response(
+                {
+                    "error": "No se pudo guardar el ejercicio. Inténtalo de nuevo.",
+                    "code": "generation_persistence_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        if session_not_available:
+            return Response(
+                {"error": "La sesión de entrenamiento ya no está disponible"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response(response_data, status=status.HTTP_201_CREATED)
 
 
 class ResponderEntrenamientoView(APIView):
@@ -455,7 +517,7 @@ class ResponderEntrenamientoView(APIView):
         es_correcta = opcion.es_correcta
         explicacion_mostrada = es_correcta or numero_intento >= 3
 
-        IntentoEntrenamiento.objects.create(
+        intento = IntentoEntrenamiento.objects.create(
             sesion=sesion,
             pregunta_ia=pregunta_ia,
             opcion_seleccionada=opcion,
@@ -482,23 +544,17 @@ class ResponderEntrenamientoView(APIView):
         # 2. Actualizar ProgresoDebilidad
         progreso = ProgresoDebilidad.objects.filter(usuario=request.user, debilidad=pregunta_ia.debilidad_objetivo).first()
         if progreso:
-            # Determinar tipo de error usando Gemma si falló
-            tipo_error = None
-            if not es_correcta:
-                try:
-                    tutor_ai = TutorAI.get_instance()
-                    opcion_correcta = pregunta_ia.opciones.filter(es_correcta=True).first()
-                    correcta_texto = opcion_correcta.texto if opcion_correcta else ""
-                    diag = tutor_ai.diagnosticar_error(pregunta_ia.enunciado, correcta_texto, opcion.texto)
-                    tipo_error = diag.get('tipo_error', 'conceptual')
-                except Exception:
-                    tipo_error = 'conceptual'
-            
             progreso.registrar_intento(
                 es_correcta=es_correcta,
                 dificultad=pregunta_ia.dificultad,
-                tipo_error=tipo_error,
+                tipo_error=None,
             )
+
+        from apps.student_model.services import StudentModelService
+        try:
+            StudentModelService.record_training_attempt(intento)
+        except Exception:
+            logger.exception('No se pudo registrar la observación del intento de entrenamiento %s', intento.pk)
             
         # Determinar microvictoria motivacional
         microvictoria = None
@@ -575,5 +631,3 @@ class PromocionarPreguntaIAView(APIView):
             "message": "Pregunta IA promocionada con éxito al banco oficial",
             "pregunta_oficial_id": pregunta_oficial.id
         })
-
-

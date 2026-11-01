@@ -1,4 +1,7 @@
+import logging
 import random
+from uuid import UUID
+from django.db import transaction
 from django.db.models import Q
 from rest_framework import viewsets, views, status, permissions
 from rest_framework.response import Response
@@ -6,6 +9,8 @@ from django.utils import timezone
 from .models import Simulacro, DetalleSimulacro
 from apps.preguntas.models import Pregunta, OpcionRespuesta, ProgresoDebilidad
 from .serializers import SimulacroSerializer
+
+logger = logging.getLogger(__name__)
 
 class SimulacroViewSet(viewsets.ReadOnlyModelViewSet):
     """
@@ -168,6 +173,11 @@ class FinalizarSimulacroView(views.APIView):
 
         for detalle in simulacro.detalles.select_related('pregunta__subarea', 'pregunta__area').all():
             registrar_progreso_simulacro(detalle, request.user)
+            try:
+                from apps.student_model.services import StudentModelService
+                StudentModelService.record_simulacro_detail(detalle)
+            except Exception:
+                logger.exception('No se pudo registrar la observación del detalle de simulacro %s', detalle.pk)
 
         simulacro.tiempo_usado_segundos = tiempo
         simulacro.puntaje_total = simulacro.calcular_puntaje()
@@ -180,6 +190,7 @@ class FinalizarSimulacroView(views.APIView):
 class SincronizarOfflineView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request):
         """
         Recibe un simulacro completado en modo offline y lo persiste en la BD.
@@ -187,25 +198,47 @@ class SincronizarOfflineView(views.APIView):
         Payload esperado: { puntaje, correctas, total, tiempo_usado_segundos, detalles: [...] }
         """
         data = request.data
+        client_id = data.get('client_simulation_id')
+        if not client_id:
+            return Response(
+                {'error': 'Debe proporcionar client_simulation_id para sincronizar el simulacro.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            client_id = UUID(str(client_id))
+        except (TypeError, ValueError, AttributeError):
+            return Response({'error': 'client_simulation_id no es un UUID válido.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        puntaje   = data.get('puntaje', 0)
-        tiempo    = data.get('tiempo_usado_segundos', 0)
-        detalles  = data.get('detalles', [])
+        puntaje = data.get('puntaje', 0)
+        tiempo = data.get('tiempo_usado_segundos', 0)
+        detalles = data.get('detalles', [])
 
-        simulacro = Simulacro.objects.create(
+        simulacro, created = Simulacro.objects.get_or_create(
             usuario=request.user,
-            completado=True,
-            puntaje_total=puntaje,
-            tiempo_usado_segundos=tiempo,
-            fecha_fin=timezone.now()
+            client_simulation_id=client_id,
+            defaults={
+                'completado': True,
+                'puntaje_total': puntaje,
+                'tiempo_usado_segundos': tiempo,
+                'fecha_fin': timezone.now(),
+            },
         )
+
+        if not created:
+            self._record_observations(simulacro)
+            return Response({
+                'status': 'sincronizado',
+                'id': simulacro.id,
+                'detalles_guardados': simulacro.detalles.count(),
+                'detalles_recibidos': len(detalles),
+            }, status=status.HTTP_200_OK)
 
         # Intentar reconstruir DetalleSimulacro buscando la pregunta por enunciado
         detalles_a_crear = []
+        preguntas_incluidas = set()
         for det in detalles:
             pregunta_data = det.get('pregunta', {})
             enunciado     = pregunta_data.get('enunciado', '').strip()
-            es_correcta   = det.get('es_correcta', False)
 
             if not enunciado:
                 continue
@@ -213,7 +246,8 @@ class SincronizarOfflineView(views.APIView):
             # Buscar pregunta oficial por texto de enunciado (exacto o similar)
             pregunta_obj = Pregunta.objects.filter(enunciado=enunciado).first()
 
-            if pregunta_obj:
+            if pregunta_obj and pregunta_obj.pk not in preguntas_incluidas:
+                preguntas_incluidas.add(pregunta_obj.pk)
                 # Intentar hallar la opción seleccionada
                 opcion_seleccionada = None
                 opcion_seleccionada_texto = None
@@ -233,6 +267,8 @@ class SincronizarOfflineView(views.APIView):
                         texto=opcion_seleccionada_texto
                     ).first()
 
+                es_correcta = bool(opcion_seleccionada and opcion_seleccionada.es_correcta)
+
                 detalles_a_crear.append(DetalleSimulacro(
                     simulacro=simulacro,
                     pregunta=pregunta_obj,
@@ -242,6 +278,8 @@ class SincronizarOfflineView(views.APIView):
 
         if detalles_a_crear:
             DetalleSimulacro.objects.bulk_create(detalles_a_crear)
+
+            self._record_observations(simulacro)
 
             # Recalcular puntaje real basado en los detalles reconstruidos
             correctas_reales = sum(1 for d in detalles_a_crear if d.es_correcta)
@@ -255,6 +293,21 @@ class SincronizarOfflineView(views.APIView):
             "detalles_guardados": len(detalles_a_crear),
             "detalles_recibidos": len(detalles)
         }, status=status.HTTP_201_CREATED)
+
+    @staticmethod
+    def _record_observations(simulacro):
+        from apps.student_model.services import StudentModelService
+
+        for detalle in simulacro.detalles.select_related(
+            'simulacro__usuario', 'pregunta__area', 'pregunta__subarea'
+        ):
+            try:
+                StudentModelService.record_simulacro_detail(detalle)
+            except Exception:
+                logger.exception(
+                    'No se pudo guardar observación/hipótesis del detalle offline %s',
+                    detalle.pk,
+                )
 
 
 class SincronizarPartidasOfflineView(views.APIView):

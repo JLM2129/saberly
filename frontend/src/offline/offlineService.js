@@ -1,5 +1,16 @@
 import { OFF_QUESTIONS_DATA } from './questions_data';
 
+const createClientSimulationId = () => {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+
 // Generar un simulacro localmente
 export const generateLocalSimulacro = (tipo = '20%') => {
     const normalizedTipo = tipo.toUpperCase();
@@ -132,6 +143,7 @@ export const generateLocalSimulacro = (tipo = '20%') => {
 
     return {
         id: 'local_' + Date.now(),
+        client_simulation_id: createClientSimulationId(),
         tipo: tipo,
         fecha_creacion: new Date().toISOString(),
         completado: false,
@@ -189,6 +201,11 @@ export const syncOfflineResults = async () => {
     if (pendientes.length > 0) {
         for (const resultado of pendientes) {
             try {
+                if (!resultado.client_simulation_id) {
+                    resultado.client_simulation_id = createClientSimulationId();
+                    localStorage.setItem('historial_offline', JSON.stringify(historial));
+                }
+
                 const response = await fetch(`${import.meta.env.VITE_API_URL}/simulacros/sincronizar_offline/`, {
                     method: 'POST',
                     headers: {
@@ -200,6 +217,7 @@ export const syncOfflineResults = async () => {
 
                 if (response.ok) {
                     resultado.sincronizado = true;
+                    localStorage.setItem('historial_offline', JSON.stringify(historial));
                 }
             } catch (error) {
                 console.error('Error sincronizando:', error);

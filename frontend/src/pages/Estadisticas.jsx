@@ -5,6 +5,7 @@ import { isAuthenticated } from '../services/auth';
 import juegosService from '../services/juegos';
 import RefuerzoIA from '../components/RefuerzoIA';
 import EntrenamientoAdaptativo from '../components/EntrenamientoAdaptativo';
+import StudentSkillSummary from '../components/StudentSkillSummary';
 
 export default function Estadisticas() {
     const [simulacros, setSimulacros] = useState([]);
@@ -171,6 +172,7 @@ export default function Estadisticas() {
             </div>
 
             {/* Nuevo: Entrenamiento Adaptativo e Inteligente */}
+            <StudentSkillSummary />
             <EntrenamientoAdaptativo />
 
             {/* Nuevo: Refuerzo Personalizado con IA */}

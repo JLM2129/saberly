@@ -1,0 +1,102 @@
+.student-skill-summary {
+    margin: 0 0 2rem;
+    padding: 1.5rem 1.75rem;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    background: rgba(12, 22, 35, 0.62);
+}
+
+.student-skill-summary__heading {
+    margin-bottom: 1rem;
+}
+
+.student-skill-summary__eyebrow {
+    margin: 0 0 0.25rem;
+    color: #56c9b3;
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+}
+
+.student-skill-summary h2 {
+    margin: 0;
+    font-size: 1.35rem;
+}
+
+.student-skill-summary__muted {
+    margin: 0;
+    color: var(--text-muted, #aeb9c6);
+    line-height: 1.5;
+}
+
+.student-skill-summary__list {
+    display: grid;
+}
+
+.student-skill-summary__row {
+    display: grid;
+    grid-template-columns: minmax(150px, 1.4fr) minmax(145px, 1fr) minmax(85px, 0.55fr) minmax(170px, 1fr);
+    align-items: center;
+    gap: 1rem;
+    padding: 0.9rem 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.student-skill-summary__skill,
+.student-skill-summary__mastery,
+.student-skill-summary__evidence,
+.student-skill-summary__trend {
+    display: grid;
+    gap: 0.25rem;
+}
+
+.student-skill-summary__skill span,
+.student-skill-summary__evidence span,
+.student-skill-summary__trend small {
+    color: var(--text-muted, #aeb9c6);
+    font-size: 0.82rem;
+}
+
+.student-skill-summary__mastery > span {
+    color: #b8e7dc;
+    font-size: 0.9rem;
+    font-weight: 650;
+}
+
+.student-skill-summary__meter {
+    height: 6px;
+    overflow: hidden;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.12);
+}
+
+.student-skill-summary__meter span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: #56c9b3;
+}
+
+.student-skill-summary__evidence {
+    justify-items: start;
+}
+
+.student-skill-summary__trend > span {
+    font-size: 0.9rem;
+}
+
+@media (max-width: 760px) {
+    .student-skill-summary {
+        padding: 1.2rem;
+    }
+
+    .student-skill-summary__row {
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 0.75rem;
+    }
+
+    .student-skill-summary__mastery,
+    .student-skill-summary__trend {
+        grid-column: 1 / -1;
+    }
+}

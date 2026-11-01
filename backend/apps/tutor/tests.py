@@ -1,7 +1,10 @@
-from unittest.mock import patch
+import json
+from unittest.mock import Mock, patch
 import os
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.db import DatabaseError
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -13,11 +16,16 @@ from apps.preguntas.models import (
 	Pregunta,
 	PreguntaIA,
 	ProgresoDebilidad,
+	SesionEntrenamiento,
 	SubArea,
 	IntentoEntrenamiento,
 )
 from apps.simulacros.models import DetalleSimulacro, Simulacro
-from .ai_service import TutorAI
+from .ai_service import (
+	AIProviderGenerationError,
+	InvalidAIProviderResponseError,
+	TutorAI,
+)
 from .ai_provider import get_model_name
 from .flashcard_service import FlashcardService
 
@@ -27,6 +35,7 @@ User = get_user_model()
 
 class AdaptiveTrainingContractTests(TestCase):
 	def setUp(self):
+		cache.clear()
 		self.client = APIClient()
 		self.user = User.objects.create_user(
 			email='student@test.com',
@@ -67,15 +76,426 @@ class AdaptiveTrainingContractTests(TestCase):
 		question = self.valid_generated_question()
 		self.assertIs(TutorAI.validar_pregunta_entrenamiento(question), question)
 
-		invalid = {**question, 'opciones': question['opciones'][:3]}
-		with self.assertRaises(ValueError):
-			TutorAI.validar_pregunta_entrenamiento(invalid)
+		invalid_cases = [
+			('enunciado ausente', {'__remove_fields__': ['enunciado']}),
+			('enunciado vacío', {'enunciado': ' \t '}),
+			('enunciado no textual', {'enunciado': 42}),
+			('opciones ausentes', {'__remove_fields__': ['opciones']}),
+			('tres opciones', {'opciones': question['opciones'][:3]}),
+			('cinco opciones', {'opciones': question['opciones'] + [question['opciones'][0]]}),
+			('opción no diccionario', {'opciones': [*question['opciones'][:3], 'opción']}),
+			('opción vacía', {'opciones': [
+				{**question['opciones'][0], 'texto': '  '},
+				*question['opciones'][1:],
+			]}),
+			('opción no textual', {'opciones': [
+				{**question['opciones'][0], 'texto': 7},
+				*question['opciones'][1:],
+			]}),
+			('opciones duplicadas con mayúsculas y espacios', {'opciones': [
+				{**question['opciones'][0], 'texto': 'Respuesta repetida'},
+				{**question['opciones'][1], 'texto': '  respuesta   REPETIDA  '},
+				*question['opciones'][2:],
+			]}),
+			('indicador de corrección ausente', {'opciones': [
+				{key: value for key, value in question['opciones'][0].items() if key != 'es_correcta'},
+				*question['opciones'][1:],
+			]}),
+			('indicador cero', {'opciones': [
+				{**question['opciones'][0], 'es_correcta': 0},
+				*question['opciones'][1:],
+			]}),
+			('indicador uno', {'opciones': [
+				{**question['opciones'][0], 'es_correcta': 1},
+				*question['opciones'][1:],
+			]}),
+			('indicador textual', {'opciones': [
+				{**question['opciones'][0], 'es_correcta': 'true'},
+				*question['opciones'][1:],
+			]}),
+			('ninguna respuesta correcta', {'opciones': [
+				{**option, 'es_correcta': False} for option in question['opciones']
+			]}),
+			('dos respuestas correctas', {'opciones': [
+				{**option, 'es_correcta': index < 2}
+				for index, option in enumerate(question['opciones'])
+			]}),
+			('dificultad ausente', {'__remove_fields__': ['dificultad']}),
+			('dificultad nula', {'dificultad': None}),
+			('dificultad inválida', {'dificultad': 'extrema'}),
+			('pista ausente', {'__remove_fields__': ['pista']}),
+			('pista vacía', {'pista': ''}),
+			('ejemplo vacío', {'ejemplo': '  '}),
+			('ejemplo ausente', {'__remove_fields__': ['ejemplo']}),
+			('explicación vacía', {'explicacion': '\n'}),
+			('explicación no textual', {'explicacion': ['texto']}),
+			('explicación ausente', {'__remove_fields__': ['explicacion']}),
+		]
 
-		invalid = {**question, 'opciones': [
-			{**option, 'es_correcta': True} for option in question['opciones']
-		]}
-		with self.assertRaises(ValueError):
-			TutorAI.validar_pregunta_entrenamiento(invalid)
+		for case_name, changes in invalid_cases:
+			with self.subTest(case=case_name):
+				invalid = {**question, **{
+					key: value for key, value in changes.items()
+					if key != '__remove_fields__'
+				}}
+				for field in changes.get('__remove_fields__', []):
+					invalid.pop(field)
+				with self.assertRaises(ValueError):
+					TutorAI.validar_pregunta_entrenamiento(invalid)
+
+	def test_generated_question_contract_accepts_each_valid_difficulty(self):
+		for difficulty, _ in Pregunta.DIFICULTAD_CHOICES:
+			with self.subTest(difficulty=difficulty):
+				question = {**self.valid_generated_question(), 'dificultad': difficulty}
+				self.assertIs(TutorAI.validar_pregunta_entrenamiento(question), question)
+
+	def test_generated_question_contract_does_not_require_curricular_competence(self):
+		question = self.valid_generated_question()
+
+		validated = TutorAI.validar_pregunta_entrenamiento(question)
+
+		self.assertIs(validated, question)
+		self.assertNotIn('competencia', validated)
+		self.assertEqual(validated['enunciado'], question['enunciado'])
+		self.assertEqual(validated['opciones'], question['opciones'])
+
+	def test_training_generator_returns_valid_provider_question(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.return_value = Mock(
+			text=json.dumps(self.valid_generated_question())
+		)
+
+		result = tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+		self.assertEqual(result, self.valid_generated_question())
+
+	def test_training_generator_wraps_connection_errors(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.side_effect = ConnectionError('private detail')
+
+		with self.assertRaises(AIProviderGenerationError):
+			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def test_training_generator_wraps_provider_exceptions(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.side_effect = RuntimeError('private detail')
+
+		with self.assertRaises(AIProviderGenerationError):
+			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def test_training_generator_rejects_empty_provider_response(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.return_value = Mock(text=' \n ')
+
+		with self.assertRaises(InvalidAIProviderResponseError):
+			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def test_training_generator_rejects_invalid_json_provider_response(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.return_value = Mock(text='{invalid json')
+
+		with self.assertRaises(InvalidAIProviderResponseError):
+			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def test_training_generator_rejects_provider_error_payload(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.return_value = Mock(
+			text=json.dumps({'error': 'provider internal detail'})
+		)
+
+		with self.assertRaises(InvalidAIProviderResponseError):
+			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def test_training_generator_does_not_hide_unexpected_response_interpretation_errors(self):
+		tutor = TutorAI.__new__(TutorAI)
+		tutor.client = Mock()
+		tutor.model_name = 'test-model'
+		tutor.client.models.generate_content.return_value = Mock(text='{}')
+
+		with patch.object(TutorAI, '_extract_json', side_effect=RuntimeError('private detail')):
+			with self.assertRaisesRegex(RuntimeError, 'private detail'):
+				tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+	def assert_training_generation_failure(
+		self,
+		generation_error,
+		expected_status,
+		expected_code,
+		session_id=None,
+	):
+		tutor = Mock()
+		tutor.generar_pregunta_entrenamiento.side_effect = generation_error
+		payload = {'debilidad': self.subarea.nombre}
+		if session_id is not None:
+			payload['sesion_id'] = session_id
+
+		with patch('apps.tutor.views.TutorAI.get_instance', return_value=tutor):
+			response = self.client.post(
+				'/api/tutor/entrenamiento/iniciar/',
+				payload,
+				format='json',
+			)
+
+		self.assertEqual(response.status_code, expected_status)
+		self.assertEqual(response.data['code'], expected_code)
+		self.assertNotIn('private detail', str(response.data))
+		tutor.validar_pregunta_entrenamiento.assert_not_called()
+		self.assertEqual(PreguntaIA.objects.count(), 0)
+		self.assertEqual(OpcionRespuestaIA.objects.count(), 0)
+		return response
+
+	def test_provider_failure_returns_controlled_error_without_empty_session(self):
+		self.assert_training_generation_failure(
+			AIProviderGenerationError('private detail'),
+			503,
+			'ai_provider_unavailable',
+		)
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_invalid_provider_response_returns_bad_gateway_without_persistence(self):
+		self.assert_training_generation_failure(
+			InvalidAIProviderResponseError('private detail'),
+			502,
+			'ai_provider_invalid_response',
+		)
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_unexpected_generation_error_returns_safe_internal_error(self):
+		response = self.assert_training_generation_failure(
+			RuntimeError('private detail'),
+			500,
+			'internal_generation_error',
+		)
+		self.assertNotIn('private detail', response.data['error'])
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_invalid_provider_question_schema_returns_bad_gateway(self):
+		incomplete_question = {
+			**self.valid_generated_question(),
+			'explicacion': '',
+		}
+		tutor = Mock()
+		tutor.generar_pregunta_entrenamiento.return_value = incomplete_question
+		tutor.validar_pregunta_entrenamiento.side_effect = TutorAI.validar_pregunta_entrenamiento
+
+		with patch('apps.tutor.views.TutorAI.get_instance', return_value=tutor):
+			response = self.client.post(
+				'/api/tutor/entrenamiento/iniciar/',
+				{'debilidad': self.subarea.nombre},
+				format='json',
+			)
+
+		self.assertEqual(response.status_code, 502)
+		self.assertEqual(response.data['code'], 'ai_provider_invalid_response')
+		self.assertEqual(PreguntaIA.objects.count(), 0)
+		self.assertEqual(OpcionRespuestaIA.objects.count(), 0)
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_existing_session_counters_remain_unchanged_on_generation_failure(self):
+		session = SesionEntrenamiento.objects.create(
+			usuario=self.user,
+			debilidad=self.subarea.nombre,
+			area=self.area,
+			preguntas_generadas=2,
+			intentos_totales=5,
+			aciertos_totales=3,
+		)
+
+		self.assert_training_generation_failure(
+			AIProviderGenerationError('private detail'),
+			503,
+			'ai_provider_unavailable',
+			session_id=session.id,
+		)
+
+		session.refresh_from_db()
+		self.assertEqual(SesionEntrenamiento.objects.count(), 1)
+		self.assertEqual(session.preguntas_generadas, 2)
+		self.assertEqual(session.intentos_totales, 5)
+		self.assertEqual(session.aciertos_totales, 3)
+
+	def post_valid_training_question(self, session_id=None):
+		tutor = Mock()
+		tutor.generar_pregunta_entrenamiento.return_value = self.valid_generated_question()
+		tutor.validar_pregunta_entrenamiento.side_effect = TutorAI.validar_pregunta_entrenamiento
+		payload = {'debilidad': self.subarea.nombre}
+		if session_id is not None:
+			payload['sesion_id'] = session_id
+		with patch('apps.tutor.views.TutorAI.get_instance', return_value=tutor):
+			return self.client.post(
+				'/api/tutor/entrenamiento/iniciar/',
+				payload,
+				format='json',
+			)
+
+	def assert_no_generated_records(self):
+		self.assertEqual(PreguntaIA.objects.count(), 0)
+		self.assertEqual(OpcionRespuestaIA.objects.count(), 0)
+
+	def test_persist_question_failure_rolls_back_without_creating_session(self):
+		with patch.object(
+			PreguntaIA.objects,
+			'create',
+			side_effect=DatabaseError('private database detail'),
+		):
+			response = self.post_valid_training_question()
+
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.data['code'], 'generation_persistence_error')
+		self.assertNotIn('private database detail', str(response.data))
+		self.assert_no_generated_records()
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_option_persistence_failures_roll_back_question_options_and_session(self):
+		original_create = OpcionRespuestaIA.objects.create
+
+		for failing_option_number in (1, 2, 4):
+			with self.subTest(failing_option_number=failing_option_number):
+				create_count = 0
+
+				def create_option_with_failure(*args, **kwargs):
+					nonlocal create_count
+					create_count += 1
+					if create_count == failing_option_number:
+						raise DatabaseError('private database detail')
+					return original_create(*args, **kwargs)
+
+				with patch.object(
+					OpcionRespuestaIA.objects,
+					'create',
+					side_effect=create_option_with_failure,
+				):
+					response = self.post_valid_training_question()
+
+				self.assertEqual(response.status_code, 500)
+				self.assertEqual(response.data['code'], 'generation_persistence_error')
+				self.assertNotIn('private database detail', str(response.data))
+				self.assert_no_generated_records()
+				self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_new_session_creation_failure_leaves_no_question_or_session(self):
+		with patch.object(
+			SesionEntrenamiento.objects,
+			'create',
+			side_effect=DatabaseError('private database detail'),
+		):
+			response = self.post_valid_training_question()
+
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.data['code'], 'generation_persistence_error')
+		self.assert_no_generated_records()
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_new_session_counter_save_failure_rolls_back_all_records(self):
+		original_save = SesionEntrenamiento.save
+
+		def fail_counter_update(instance, *args, **kwargs):
+			if kwargs.get('update_fields') == ['preguntas_generadas', 'nivel_actual']:
+				raise DatabaseError('private database detail')
+			return original_save(instance, *args, **kwargs)
+
+		with patch.object(SesionEntrenamiento, 'save', new=fail_counter_update):
+			response = self.post_valid_training_question()
+
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.data['code'], 'generation_persistence_error')
+		self.assertNotIn('private database detail', str(response.data))
+		self.assert_no_generated_records()
+		self.assertEqual(SesionEntrenamiento.objects.count(), 0)
+
+	def test_session_counter_save_failure_rolls_back_question_and_options(self):
+		session = SesionEntrenamiento.objects.create(
+			usuario=self.user,
+			debilidad=self.subarea.nombre,
+			area=self.area,
+			preguntas_generadas=2,
+			intentos_totales=5,
+			aciertos_totales=3,
+		)
+		original_save = SesionEntrenamiento.save
+
+		def fail_counter_update(instance, *args, **kwargs):
+			if kwargs.get('update_fields') == ['preguntas_generadas', 'nivel_actual']:
+				raise DatabaseError('private database detail')
+			return original_save(instance, *args, **kwargs)
+
+		with patch.object(SesionEntrenamiento, 'save', new=fail_counter_update):
+			response = self.post_valid_training_question(session.id)
+
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.data['code'], 'generation_persistence_error')
+		self.assertNotIn('private database detail', str(response.data))
+		self.assert_no_generated_records()
+		self.assertEqual(SesionEntrenamiento.objects.count(), 1)
+		session.refresh_from_db()
+		self.assertEqual(session.preguntas_generadas, 2)
+		self.assertEqual(session.intentos_totales, 5)
+		self.assertEqual(session.aciertos_totales, 3)
+
+	def test_successful_generation_persists_question_options_and_new_session(self):
+		response = self.post_valid_training_question()
+
+		self.assertEqual(response.status_code, 201)
+		self.assertEqual(PreguntaIA.objects.count(), 1)
+		question = PreguntaIA.objects.get()
+		self.assertEqual(question.opciones.count(), 4)
+		self.assertEqual(SesionEntrenamiento.objects.count(), 1)
+		session = SesionEntrenamiento.objects.get()
+		self.assertEqual(session.preguntas_generadas, 1)
+		self.assertEqual(session.nivel_actual, 'facil')
+		self.assertEqual(question.sesion_id, session.id)
+
+	def test_successful_generation_updates_existing_session_once(self):
+		session = SesionEntrenamiento.objects.create(
+			usuario=self.user,
+			debilidad=self.subarea.nombre,
+			area=self.area,
+			preguntas_generadas=2,
+			intentos_totales=5,
+			aciertos_totales=3,
+		)
+
+		response = self.post_valid_training_question(session.id)
+
+		self.assertEqual(response.status_code, 201)
+		self.assertEqual(PreguntaIA.objects.count(), 1)
+		self.assertEqual(PreguntaIA.objects.get().opciones.count(), 4)
+		self.assertEqual(SesionEntrenamiento.objects.count(), 1)
+		session.refresh_from_db()
+		self.assertEqual(session.preguntas_generadas, 3)
+		self.assertEqual(session.intentos_totales, 5)
+		self.assertEqual(session.aciertos_totales, 3)
+
+	def test_user_cannot_generate_into_another_users_session(self):
+		other_user = User.objects.create_user(
+			email='other-session-owner@test.com',
+			password='password123',
+		)
+		other_session = SesionEntrenamiento.objects.create(
+			usuario=other_user,
+			debilidad=self.subarea.nombre,
+			area=self.area,
+			preguntas_generadas=4,
+		)
+
+		response = self.post_valid_training_question(other_session.id)
+
+		self.assertEqual(response.status_code, 404)
+		self.assert_no_generated_records()
+		other_session.refresh_from_db()
+		self.assertEqual(other_session.preguntas_generadas, 4)
 
 	@patch('apps.tutor.views.TutorAI.get_instance')
 	def test_training_hides_correct_answer_until_response(self, get_instance):
@@ -154,7 +574,8 @@ class AdaptiveTrainingContractTests(TestCase):
 			format='json'
 		)
 
-		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.status_code, 502)
+		self.assertEqual(response.data['code'], 'ai_provider_invalid_response')
 		self.assertEqual(PreguntaIA.objects.count(), 0)
 
 	def test_official_bank_does_not_expose_correct_answers(self):
