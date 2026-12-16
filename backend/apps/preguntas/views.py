@@ -8,16 +8,25 @@ from django.conf import settings
 
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import api_view, permission_classes, action
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.exceptions import APIException, ValidationError
+from django.db import IntegrityError, models, transaction
 
-from .models import Area, Pregunta, SubArea, Contexto, OpcionRespuesta
+from .models import Area, Pregunta, SubArea, Contexto, OpcionRespuesta, RegistroAuditoriaPregunta
+from .models import PreguntaIA
 from .serializers import AreaSerializer, PreguntaSerializer, PreguntaBlindSerializer, PreguntaCreateSerializer
-
-from apps.preguntas.services.contexto_service import (
-    asegurar_contexto_por_area,
-    asignar_contextos_a_preguntas
+from .serializers import PreguntaIABlindSerializer
+from apps.users.models import InstitutionMembership
+from .services.question_lifecycle import (
+    accessible_official_questions,
+    content_fingerprint,
+    find_question_duplicate,
+    validate_basic_question,
 )
+
+from apps.preguntas.services.contexto_service import contar_preguntas_sin_contexto
 
 
 class IsTeacher(permissions.BasePermission):
@@ -25,7 +34,15 @@ class IsTeacher(permissions.BasePermission):
     Permiso personalizado para verificar si el usuario es docente
     """
     def has_permission(self, request, view):
-        return request.user and request.user.is_authenticated and request.user.is_teacher
+        if not request.user or not request.user.is_authenticated:
+            return False
+        return bool(
+            request.user.is_teacher
+            or InstitutionMembership.objects.filter(
+                user=request.user,
+                role__in=['teacher', 'admin'],
+            ).exists()
+        )
 
 class IsContentAdmin(permissions.BasePermission):
     """
@@ -33,6 +50,21 @@ class IsContentAdmin(permissions.BasePermission):
     """
     def has_permission(self, request, view):
         return request.user and request.user.is_authenticated and request.user.is_content_admin
+
+
+class IsSuperuserOrContentAdmin(permissions.BasePermission):
+    """
+    Funciones administrativas de contenido. is_staff no concede acceso por sí solo.
+    """
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(user and user.is_authenticated and (user.is_superuser or user.is_content_admin))
+
+
+class QuestionDuplicateConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_code = 'DUPLICADO_EXACTO'
+    default_detail = 'La pregunta ya existe en este banco.'
 
 
 class AreaViewSet(viewsets.ReadOnlyModelViewSet):
@@ -52,24 +84,121 @@ class PreguntaViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticatedOrReadOnly]
     
     def get_queryset(self):
-        queryset = super().get_queryset()
+        queryset = accessible_official_questions(self.request.user).select_related(
+            'contexto', 'subarea__area', 'institution'
+        ).prefetch_related('opciones')
         area_id = self.request.query_params.get('area_id')
         if area_id:
-            queryset = queryset.filter(subarea__area_id=area_id)
+            queryset = queryset.filter(area_id=area_id)
         return queryset
 
+class PersonalQuestionBankView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        questions = PreguntaIA.objects.filter(usuario=request.user).prefetch_related('opciones')
+        return Response(PreguntaIABlindSerializer(questions, many=True).data)
 
 class TeacherPreguntaViewSet(viewsets.ModelViewSet):
     """
     ViewSet para que los docentes puedan crear, editar y eliminar preguntas
     """
-    queryset = Pregunta.objects.all().select_related('contexto', 'area', 'subarea').prefetch_related('opciones')
+    queryset = Pregunta.objects.filter(scope='institutional').select_related('contexto', 'area', 'subarea', 'institution').prefetch_related('opciones')
     permission_classes = [IsAuthenticated, IsTeacher]
     
     def get_serializer_class(self):
         if self.action in ['create', 'update', 'partial_update']:
             return PreguntaCreateSerializer
         return PreguntaSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        user = self.request.user
+        if user.is_superuser or user.is_content_admin:
+            return queryset
+        institution_ids = InstitutionMembership.objects.filter(
+            user=user,
+            role__in=['teacher', 'admin'],
+        ).values_list('institution_id', flat=True)
+        return queryset.filter(institution_id__in=institution_ids)
+
+    def _teacher_institution(self, default_institution_id=None):
+        memberships = InstitutionMembership.objects.filter(
+            user=self.request.user,
+            role__in=['teacher', 'admin'],
+        ).select_related('institution')
+        requested_institution = self.request.data.get('institution_id') or default_institution_id
+        if requested_institution:
+            membership = memberships.filter(institution_id=requested_institution).first()
+        else:
+            membership = memberships.first() if memberships.count() == 1 else None
+        if memberships.count() > 1 and not requested_institution:
+            raise ValidationError({'institution_id': 'Selecciona la institución en la que administrarás esta pregunta.'})
+        if not membership:
+            raise ValidationError({'institution': 'El docente no tiene una membresía institucional activa.'})
+        return membership.institution
+
+    def perform_create(self, serializer):
+        institution = self._teacher_institution()
+        data = dict(serializer.validated_data)
+        data['opciones'] = serializer.validated_data['opciones']
+        validate_basic_question(data, required_competence=True)
+        duplicate = find_question_duplicate(
+            data,
+            scope='institutional',
+            institution_id=institution.pk,
+        )
+        if duplicate['code'] == 'DUPLICADO_EXACTO':
+            raise ValidationError({
+                'duplicate': duplicate['code'],
+                'similarity': duplicate['similarity'],
+                'detail': 'La pregunta ya existe en el banco visible para esta institución.',
+            })
+        try:
+            serializer.save(
+                scope='institutional',
+                origin='teacher',
+                institution=institution,
+                created_by=self.request.user,
+                institutional_status='published',
+                eligibility_status='review' if duplicate['code'] == 'POSIBLE_DUPLICADO' else 'pending',
+                active=True,
+            )
+        except IntegrityError as exc:
+            raise QuestionDuplicateConflict() from exc
+
+    def perform_update(self, serializer):
+        instance = self.get_object()
+        institution = self._teacher_institution(default_institution_id=instance.institution_id)
+        if instance.institution_id != institution.pk:
+            raise ValidationError({'institution': 'No puedes modificar preguntas de otra institución.'})
+        data = {
+            'enunciado': serializer.validated_data.get('enunciado', instance.enunciado),
+            'dificultad': serializer.validated_data.get('dificultad', instance.dificultad),
+            'competencia': serializer.validated_data.get('competencia', instance.competencia),
+            'explicacion': serializer.validated_data.get('explicacion', instance.explicacion),
+            'opciones': serializer.validated_data.get('opciones', list(instance.opciones.all())),
+        }
+        validate_basic_question(data, required_competence=True)
+        duplicate = find_question_duplicate(
+            data,
+            scope='institutional',
+            institution_id=institution.pk,
+            exclude=('official', instance.pk),
+        )
+        if duplicate['code'] == 'DUPLICADO_EXACTO':
+            raise ValidationError({'duplicate': duplicate['code'], 'similarity': duplicate['similarity']})
+        try:
+            serializer.save(
+                scope='institutional',
+                origin='teacher',
+                institution=institution,
+                eligibility_status='review' if duplicate['code'] == 'POSIBLE_DUPLICADO' else 'pending',
+                institutional_status='published',
+                active=True,
+            )
+        except IntegrityError as exc:
+            raise QuestionDuplicateConflict() from exc
     
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -79,13 +208,70 @@ class TeacherPreguntaViewSet(viewsets.ModelViewSet):
         # Retornar la pregunta creada con el serializer de lectura
         pregunta = serializer.instance
         response_serializer = PreguntaSerializer(pregunta, context=self.get_serializer_context())
+        response_data = dict(response_serializer.data)
+        if pregunta.eligibility_status == 'review':
+            response_data['review_warning'] = 'Posible duplicado; requiere revisión antes de optar al banco general.'
+            response_data['duplicate_status'] = 'POSIBLE_DUPLICADO'
         headers = self.get_success_headers(serializer.data)
         return Response(
-            response_serializer.data, 
+            response_data,
             status=status.HTTP_201_CREATED, 
             headers=headers
         )
     
+    @action(detail=True, methods=['post'], url_path='compartir')
+    def compartir(self, request, pk=None):
+        """
+        Activa o desactiva la autorización para mostrar la pregunta fuera de la institución propietaria.
+        Solo docentes/administradores con membresía en esa institución pueden decidirlo.
+        """
+        question = self.get_object()
+        is_owner_member = InstitutionMembership.objects.filter(
+            user=request.user,
+            institution_id=question.institution_id,
+            role__in=['teacher', 'admin'],
+        ).exists()
+        if not is_owner_member:
+            return Response(
+                {'detail': 'Solo la institución propietaria puede autorizar compartir esta pregunta.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        shared = request.data.get('shared_outside_institution')
+        if not isinstance(shared, bool):
+            raise ValidationError({'shared_outside_institution': 'Debe ser true o false.'})
+        if shared and not (
+            question.institutional_status == 'published'
+            and question.eligibility_status == 'eligible'
+            and question.active
+        ):
+            return Response(
+                {'detail': 'Solo una pregunta publicada, activa y elegible puede compartirse.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        anterior = question.shared_outside_institution
+        if anterior == shared:
+            serializer = PreguntaSerializer(question, context=self.get_serializer_context())
+            return Response(serializer.data)
+        with transaction.atomic():
+            Pregunta.objects.filter(pk=question.pk).update(shared_outside_institution=shared)
+            RegistroAuditoriaPregunta.objects.create(
+                actor=request.user,
+                accion=(
+                    RegistroAuditoriaPregunta.ACCION_COMPARTIR
+                    if shared
+                    else RegistroAuditoriaPregunta.ACCION_RETIRAR_COMPARTIR
+                ),
+                pregunta=question,
+                detalle={
+                    'institucion_id': question.institution_id,
+                    'anterior': anterior,
+                    'nuevo': shared,
+                },
+            )
+        question.shared_outside_institution = shared
+        serializer = PreguntaSerializer(question, context=self.get_serializer_context())
+        return Response(serializer.data)
+
     @action(detail=False, methods=['get'])
     def my_questions(self, request):
         """
@@ -102,19 +288,17 @@ class TeacherPreguntaViewSet(viewsets.ModelViewSet):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsSuperuserOrContentAdmin])
 def assign_context_api(request):
     """
-    Asigna contextos a preguntas que no tienen contexto.
-    Reutiliza la lógica del management command.
+    Ya no asigna ni crea contextos automáticamente. Solo informa cuántas
+    preguntas siguen sin contexto; la asignación es manual por contenido.
     """
-    contextos_creados = asegurar_contexto_por_area()
-    preguntas_actualizadas = asignar_contextos_a_preguntas()
-
     return Response({
         "status": "ok",
-        "contextos_creados": contextos_creados,
-        "preguntas_actualizadas": preguntas_actualizadas
+        "contextos_creados": 0,
+        "preguntas_actualizadas": 0,
+        "preguntas_sin_contexto": contar_preguntas_sin_contexto(),
     })
 
 
@@ -124,7 +308,7 @@ def upload_image_api(request):
     """
     Permite a docentes o admins subir una imagen al servidor (media/imagenes/).
     """
-    if not (request.user.is_teacher or request.user.is_content_admin or request.user.is_staff):
+    if not (request.user.is_teacher or request.user.is_content_admin or request.user.is_superuser):
         return Response({"error": "No tienes permisos para subir imágenes."}, status=status.HTTP_403_FORBIDDEN)
     
     file_obj = request.FILES.get('image') or request.FILES.get('archivo') or request.FILES.get('file')
@@ -323,22 +507,26 @@ def confirm_import_api(request):
         return Response({"error": f"Formato de archivo inválido: {str(e)}"}, status=400)
     
     area = Area.objects.get(nombre__iexact=data.get('nombre'))
-    preguntas_existentes = set(Pregunta.objects.filter(area=area).values_list('enunciado', flat=True))
-    
     importadas = 0
     ignoradas = 0
+    revision_manual = 0
     
     contextos = data.get('contextos', [])
     for ctx_data in contextos:
         preguntas_validas_en_ctx = []
         for preg_data in ctx_data.get('preguntas', []):
-            enunciado = preg_data.get('enunciado')
-            if not enunciado or (ignorar_duplicadas and enunciado in preguntas_existentes):
+            try:
+                validate_basic_question(preg_data, required_competence=True)
+            except ValidationError:
                 ignoradas += 1
                 continue
-                
-            opciones = preg_data.get('opciones', [])
-            if len(opciones) < 2 or sum(1 for o in opciones if o.get('es_correcta')) != 1:
+
+            duplicate = find_question_duplicate(preg_data, scope='general')
+            if duplicate['code'] == 'DUPLICADO_EXACTO':
+                ignoradas += 1
+                continue
+            if duplicate['code'] == 'POSIBLE_DUPLICADO':
+                revision_manual += 1
                 ignoradas += 1
                 continue
                 
@@ -367,6 +555,9 @@ def confirm_import_api(request):
 
             nueva_pregunta = Pregunta.objects.create(
                 area=area,
+                origin='official_import',
+                active=False,
+                eligibility_status='pending',
                 contexto=contexto,
                 enunciado=preg_data.get('enunciado'),
                 tipo=preg_data.get('tipo', 'seleccion_unica'),
@@ -383,13 +574,15 @@ def confirm_import_api(request):
                     es_correcta=opc_data.get('es_correcta', False),
                     orden=opc_idx + 1
                 )
+            nueva_pregunta.content_fingerprint = content_fingerprint(nueva_pregunta)
+            nueva_pregunta.save(update_fields=['content_fingerprint'])
             importadas += 1
-            preguntas_existentes.add(nueva_pregunta.enunciado)
             
     return Response({
         "status": "success",
         "importadas": importadas,
         "ignoradas": ignoradas,
+        "revision_manual": revision_manual,
         "imagenes_extraidas": imagenes_copiadas
     })
 

@@ -2,11 +2,22 @@ from rest_framework import views, status, permissions
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
-from django.db.models import Avg
-
+from django.db.models import Avg, Count, Q
 from apps.simulacros.models import Simulacro, DetalleSimulacro
 from apps.preguntas.models import Pregunta, Area, OpcionRespuesta, Contexto, ProgresoDebilidad
+from apps.preguntas.services.question_lifecycle import accessible_official_questions
+from apps.users.models import InstitutionMembership
+from apps.users.school_access import students_of_teacher, teacher_can_access_student
 from .permissions import IsSchoolMember, IsSaberlyAdmin
+
+SIN_INSTITUCION_MSG = 'Tu cuenta de docente no tiene una institución asignada.'
+
+
+def _colegio_del_docente(user):
+    # Varias membresías: se listan todas en orden estable (el alcance de datos ya las usa todas).
+    nombres = user.institution_memberships.order_by('institution__name').values_list('institution__name', flat=True)
+    return ', '.join(nombres)
+
 
 from .services.analytics_service import (
     calcular_proyeccion_icfes,
@@ -47,32 +58,19 @@ class ResumenEstadisticasView(views.APIView):
 class DocenteDashboardGeneralView(views.APIView):
     """
     Retorna la analítica avanzada consolidada del colegio del docente autenticado.
-    Si el usuario es un Administrador (sin colegio asignado), retorna datos globales.
+    Requiere membresía institucional; ningún rol administrativo obtiene datos globales.
     """
     permission_classes = [permissions.IsAuthenticated, IsSchoolMember]
 
     def get(self, request):
         docente = request.user
-        colegio_raw = (docente.school or '').strip()
+        colegio_raw = _colegio_del_docente(docente)
 
-        is_admin = docente.is_staff or docente.is_superuser or docente.is_content_admin
+        if not colegio_raw:
+            return Response({'error': SIN_INSTITUCION_MSG}, status=status.HTTP_403_FORBIDDEN)
 
-        # Si no tiene colegio asignado o es admin, consultar todos los estudiantes
-        if not colegio_raw or (is_admin and not colegio_raw):
-            colegio_nombre = colegio_raw or "Todas las Instituciones (Vista General)"
-            estudiantes_qs = User.objects.filter(
-                is_teacher=False,
-                is_staff=False,
-                is_superuser=False
-            )
-        else:
-            colegio_nombre = colegio_raw
-            estudiantes_qs = User.objects.filter(
-                school__iexact=colegio_raw,
-                is_teacher=False,
-                is_staff=False,
-                is_superuser=False
-            )
+        colegio_nombre = colegio_raw
+        estudiantes_qs = students_of_teacher(docente)
 
         grade_filter = request.query_params.get('grade')
         if grade_filter:
@@ -89,14 +87,8 @@ class DocenteDashboardGeneralView(views.APIView):
         fatiga = analizar_fatiga_cognitiva(simulacros_qs)
         debilidades = obtener_mapa_debilidades(estudiantes_qs)
 
-        # Grados disponibles
-        if colegio_raw:
-            grados_qs = User.objects.filter(school__iexact=colegio_raw)
-        else:
-            grados_qs = User.objects.all()
-
         grados_disponibles = list(
-            grados_qs.exclude(grade='')
+            estudiantes_qs.exclude(grade='')
             .values_list('grade', flat=True)
             .distinct()
         )
@@ -122,15 +114,11 @@ class DocenteDebilidadesGrupalesView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsSchoolMember]
 
     def get(self, request):
-        colegio_raw = (request.user.school or '').strip()
-        is_admin = request.user.is_staff or request.user.is_superuser or request.user.is_content_admin
+        colegio_raw = _colegio_del_docente(request.user)
+        if not colegio_raw:
+            return Response({'error': SIN_INSTITUCION_MSG}, status=status.HTTP_403_FORBIDDEN)
 
-        if not colegio_raw or is_admin:
-            estudiantes_qs = User.objects.filter(is_teacher=False, is_staff=False)
-            colegio_nombre = colegio_raw or "Todas las Instituciones"
-        else:
-            estudiantes_qs = User.objects.filter(school__iexact=colegio_raw, is_teacher=False, is_staff=False)
-            colegio_nombre = colegio_raw
+        estudiantes_qs = students_of_teacher(request.user)
 
         grade_filter = request.query_params.get('grade')
         if grade_filter:
@@ -138,7 +126,7 @@ class DocenteDebilidadesGrupalesView(views.APIView):
 
         debilidades = obtener_mapa_debilidades(estudiantes_qs)
         return Response({
-            'colegio': colegio_nombre,
+            'colegio': colegio_raw,
             'top_debilidades': debilidades
         })
 
@@ -150,13 +138,11 @@ class DocenteEstudiantesListView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsSchoolMember]
 
     def get(self, request):
-        colegio_raw = (request.user.school or '').strip()
-        is_admin = request.user.is_staff or request.user.is_superuser or request.user.is_content_admin
+        colegio_raw = _colegio_del_docente(request.user)
+        if not colegio_raw:
+            return Response({'error': SIN_INSTITUCION_MSG}, status=status.HTTP_403_FORBIDDEN)
 
-        if not colegio_raw or is_admin:
-            estudiantes_qs = User.objects.filter(is_teacher=False, is_staff=False, is_superuser=False)
-        else:
-            estudiantes_qs = User.objects.filter(school__iexact=colegio_raw, is_teacher=False, is_staff=False)
+        estudiantes_qs = students_of_teacher(request.user)
 
         grade_filter = request.query_params.get('grade')
         if grade_filter:
@@ -169,23 +155,22 @@ class DocenteEstudiantesListView(views.APIView):
 class DocenteEstudianteDetalleView(views.APIView):
     """
     Ficha 360° individual de un estudiante.
-    Verifica aislamiendo salvo si el solicitante es un Administrador de plataforma.
+    Requiere que el docente y el estudiante compartan una membresía institucional.
     """
     permission_classes = [permissions.IsAuthenticated, IsSchoolMember]
 
     def get(self, request, student_id):
-        docente_colegio = (request.user.school or '').strip()
-        is_admin = request.user.is_staff or request.user.is_superuser or request.user.is_content_admin
+        docente_colegio = _colegio_del_docente(request.user)
 
         estudiante = get_object_or_404(User, id=student_id)
 
-        # Si no es admin y tiene colegio, verificar coincidencia estricta
-        if not is_admin and docente_colegio:
-            if not estudiante.school or estudiante.school.strip().lower() != docente_colegio.lower():
-                return Response(
-                    {"error": "No tienes permiso para acceder a la información de estudiantes de otras instituciones."},
-                    status=status.HTTP_403_FORBIDDEN
-                )
+        if not docente_colegio:
+            return Response({'error': SIN_INSTITUCION_MSG}, status=status.HTTP_403_FORBIDDEN)
+        if not teacher_can_access_student(request.user, estudiante):
+            return Response(
+                {"error": "No tienes permiso para acceder a la información de estudiantes de otras instituciones."},
+                status=status.HTTP_403_FORBIDDEN
+            )
 
         simulacros_qs = Simulacro.objects.filter(usuario=estudiante, completado=True).order_by('fecha_fin')
         proyeccion = calcular_proyeccion_icfes(simulacros_qs)
@@ -240,15 +225,12 @@ class DocenteGenerarTallerRefuerzoView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsSchoolMember]
 
     def post(self, request):
-        colegio_raw = (request.user.school or '').strip()
-        is_admin = request.user.is_staff or request.user.is_superuser or request.user.is_content_admin
+        colegio_raw = _colegio_del_docente(request.user)
+        if not colegio_raw:
+            return Response({'error': SIN_INSTITUCION_MSG}, status=status.HTTP_403_FORBIDDEN)
 
-        if not colegio_raw or is_admin:
-            estudiantes_qs = User.objects.filter(is_teacher=False, is_staff=False)
-            colegio_nombre = colegio_raw or "General"
-        else:
-            estudiantes_qs = User.objects.filter(school__iexact=colegio_raw, is_teacher=False, is_staff=False)
-            colegio_nombre = colegio_raw
+        estudiantes_qs = students_of_teacher(request.user)
+        colegio_nombre = colegio_raw
 
         grade_filter = request.data.get('grade')
         if grade_filter:
@@ -257,7 +239,7 @@ class DocenteGenerarTallerRefuerzoView(views.APIView):
         debilidades = obtener_mapa_debilidades(estudiantes_qs)
         temas_objetivo = [d['debilidad'] for d in debilidades[:3]] if debilidades else ["General"]
         
-        preguntas_taller = Pregunta.objects.filter(active=True).order_by('?')[:10]
+        preguntas_taller = accessible_official_questions(request.user).order_by('?')[:10]
 
         preguntas_data = []
         for p in preguntas_taller:
@@ -308,12 +290,24 @@ class AdminAdopcionColegiosView(views.APIView):
     permission_classes = [permissions.IsAuthenticated, IsSaberlyAdmin]
 
     def get(self, request):
-        colegios = User.objects.exclude(school='').values('school').annotate(
-            total_estudiantes=Count('id', filter=Q(is_teacher=False, is_staff=False)),
-            total_docentes=Count('id', filter=Q(is_teacher=True))
-        ).order_by('-total_estudiantes')
+        colegios = (
+            InstitutionMembership.objects.values('institution_id', 'institution__name')
+            .annotate(
+                total_estudiantes=Count('user', filter=Q(role='student', user__is_teacher=False, user__is_staff=False), distinct=True),
+                total_docentes=Count('user', filter=Q(role='teacher') | Q(user__is_teacher=True), distinct=True),
+            )
+            .order_by('-total_estudiantes', 'institution__name')
+        )
+        colegios_data = [
+            {
+                'school': fila['institution__name'],
+                'total_estudiantes': fila['total_estudiantes'],
+                'total_docentes': fila['total_docentes'],
+            }
+            for fila in colegios
+        ]
 
         return Response({
-            'total_colegios': len(colegios),
-            'colegios': list(colegios)
+            'total_colegios': len(colegios_data),
+            'colegios': colegios_data
         })

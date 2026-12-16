@@ -81,10 +81,18 @@ const DueloMultijugador = () => {
         } catch (e) { console.error(e); }
     };
 
-    const handleAnswer = async (esCorrecta) => {
+    const handleAnswer = async (opcionId) => {
         try {
-            await juegosService.responderMulti(room.codigo, esCorrecta);
+            await juegosService.responderMulti(room.codigo, { opcion_id: opcionId });
             // El polling actualizará la pregunta
+        } catch (e) {
+            alert(e.response?.data?.error || "Error");
+        }
+    };
+
+    const handleSkip = async () => {
+        try {
+            await juegosService.responderMulti(room.codigo, { saltar: true });
         } catch (e) {
             alert(e.response?.data?.error || "Error");
         }
@@ -162,20 +170,7 @@ const DueloMultijugador = () => {
     }
 
     if (view === 'LOBBY') {
-        const userEmail = localStorage.getItem('user_email');
-        const isHost = room?.creador_email === userEmail;
-
-        if (!userEmail) {
-            return (
-                <div className="multi-container">
-                    <div className="glass-card" style={{ textAlign: 'center' }}>
-                        <h2 style={{ color: '#ef4444' }}>⚠️ Sesión incompleta</h2>
-                        <p>Por favor, cierra sesión y vuelve a ingresar para poder participar en duelos.</p>
-                        <button className="btn-primary" onClick={() => navigate('/login')} style={{ marginTop: '1rem' }}>Ir al Login</button>
-                    </div>
-                </div>
-            );
-        }
+        const isHost = !!room?.es_creador;
 
         return (
             <div className="multi-container">
@@ -186,8 +181,8 @@ const DueloMultijugador = () => {
 
                     <div className="players-list">
                         {(room?.participantes || []).map(p => (
-                            <div key={p.id} className={`player-tag ${p.email === room.creador_email ? 'is-creador' : ''}`}>
-                                👤 {p.email.split('@')[0]} {p.email === room.creador_email ? '(Host)' : ''}
+                            <div key={p.id} className={`player-tag ${p.es_creador ? 'is-creador' : ''}`}>
+                                👤 {p.alias} {p.es_creador ? '(Host)' : ''}
                             </div>
                         ))}
                     </div>
@@ -204,9 +199,8 @@ const DueloMultijugador = () => {
 
     if (view === 'GAME') {
         const currentQ = room?.pregunta_actual;
-        const userEmail = localStorage.getItem('user_email');
-        const myPart = room?.participantes.find(p => p.email === userEmail);
-        const isHost = room?.creador_email === userEmail;
+        const myPart = room?.participantes.find(p => p.es_yo);
+        const isHost = !!room?.es_creador;
 
         const hasJustResponded = myPart?.respondio_actual;
         const isPenalizedFromPrevious = myPart?.bloqueado_hasta_pregunta >= room?.pregunta_actual_idx;
@@ -227,7 +221,7 @@ const DueloMultijugador = () => {
                                         <button
                                             className="secondary-button"
                                             style={{ marginTop: '20px', padding: '5px 15px' }}
-                                            onClick={() => handleAnswer(true)} // Skip manual enviando true (ganar punto forzado)
+                                            onClick={handleSkip}
                                         >
                                             Saltar Pregunta (Forzar)
                                         </button>
@@ -287,7 +281,7 @@ const DueloMultijugador = () => {
                                         key={opt.id}
                                         className="option-button"
                                         style={{ background: 'rgba(255,255,255,0.05)' }}
-                                        onClick={() => handleAnswer(opt.es_correcta)}
+                                        onClick={() => handleAnswer(opt.id)}
                                         disabled={isBuzzerBlocked}
                                     >
                                         <span className="option-letter">{['A', 'B', 'C', 'D'][i]}</span>
@@ -303,7 +297,7 @@ const DueloMultijugador = () => {
                         {[...(room?.participantes || [])].sort((a, b) => b.puntaje - a.puntaje).map(p => (
                             <div key={p.id} className="ranking-item">
                                 <span style={{ color: p.respondio_actual ? '#ef4444' : '#fff' }}>
-                                    {p.email.split('@')[0]}
+                                    {p.alias}
                                 </span>
                                 <span style={{ fontWeight: 'bold', color: 'var(--primary)' }}>{p.puntaje}</span>
                             </div>
@@ -320,11 +314,11 @@ const DueloMultijugador = () => {
             <div className="multi-container">
                 <div className="glass-card fade-in" style={{ textAlign: 'center', padding: '4rem' }}>
                     <h1 style={{ fontSize: '4rem' }}>🏆</h1>
-                    <h1 className="hero-text-gradient">¡Victoria para {winner?.email?.split('@')[0]}!</h1>
+                    <h1 className="hero-text-gradient">¡Victoria para {winner?.alias}!</h1>
                     <div style={{ margin: '2rem 0' }}>
                         {(room?.participantes || []).map(p => (
                             <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', width: '250px', margin: '0.5rem auto' }}>
-                                <span>{p.email.split('@')[0]}</span>
+                                <span>{p.alias}</span>
                                 <span style={{ fontWeight: 'bold' }}>{p.puntaje} pts</span>
                             </div>
                         ))}

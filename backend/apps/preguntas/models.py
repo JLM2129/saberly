@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 import hashlib
 import random
+import re
 
 ERROR_DIAGNOSIS_CHOICES = [
     ('conceptual', 'Conceptual'),
@@ -27,6 +28,11 @@ EVALUATION_DIMENSION_RESULT_CHOICES = [
     ('review', 'Uncertain or requires review'),
     ('not_applicable', 'Not applicable'),
 ]
+EVALUATOR_TYPE_CHOICES = [
+    ('deterministic', 'Determinista'),
+    ('ai', 'IA'),
+    ('human', 'Humana'),
+]
 
 
 class OpcionRespuestaQuerySet(models.QuerySet):
@@ -38,6 +44,14 @@ class OpcionRespuestaQuerySet(models.QuerySet):
         'diagnostic_validated_by', 'diagnostic_validated_by_id',
         'diagnostic_validated_at', 'diagnostic_validation_digest',
     }
+    CONTENT_FIELDS = {'pregunta', 'pregunta_id', 'texto', 'es_correcta', 'orden'}
+
+    def _invalidate_questions(self, question_ids):
+        if question_ids:
+            Pregunta.objects.filter(pk__in=set(question_ids)).update(
+                eligibility_status='pending',
+                content_fingerprint='',
+            )
 
     def update(self, **kwargs):
         if self.VALIDATION_METADATA_FIELDS.intersection(kwargs) and kwargs.get(
@@ -53,6 +67,10 @@ class OpcionRespuestaQuerySet(models.QuerySet):
             kwargs.setdefault('diagnostic_validated_by', None)
             kwargs.setdefault('diagnostic_validated_at', None)
             kwargs.setdefault('diagnostic_validation_digest', '')
+        content_changed = bool(self.CONTENT_FIELDS.intersection(kwargs))
+        question_ids = list(self.values_list('pregunta_id', flat=True)) if content_changed else []
+        if content_changed and 'pregunta_id' in kwargs and not isinstance(kwargs['pregunta_id'], BaseExpression):
+            question_ids.append(kwargs['pregunta_id'])
         changed_fields = self.DIAGNOSTIC_FIELDS.intersection(kwargs)
         if changed_fields:
             with transaction.atomic(using=self.db):
@@ -69,14 +87,22 @@ class OpcionRespuestaQuerySet(models.QuerySet):
                     diagnostic_validated_at=None,
                     diagnostic_validation_digest='',
                 )
-                return super().update(**kwargs)
-        return super().update(**kwargs)
+                updated = super().update(**kwargs)
+                if content_changed:
+                    self._invalidate_questions(question_ids)
+                return updated
+        updated = super().update(**kwargs)
+        if content_changed:
+            self._invalidate_questions(question_ids)
+        return updated
 
     def bulk_create(self, objs, **kwargs):
         objs = list(objs)
         if any(obj.diagnostic_mapping_validated for obj in objs):
             raise ValidationError('Los mapeos validados requieren validación autenticada individual.')
-        return super().bulk_create(objs, **kwargs)
+        inserted = super().bulk_create(objs, **kwargs)
+        self._invalidate_questions(obj.pregunta_id for obj in objs)
+        return inserted
 
     def bulk_update(self, objs, fields, **kwargs):
         if self.VALIDATION_METADATA_FIELDS.intersection(fields):
@@ -86,7 +112,20 @@ class OpcionRespuestaQuerySet(models.QuerySet):
             obj.diagnostic_mapping_validated for obj in objs
         ):
             raise ValidationError('La validación autenticada no se puede cambiar mediante bulk_update().')
-        return super().bulk_update(objs, fields, **kwargs)
+        content_changed = bool(self.CONTENT_FIELDS.intersection(fields))
+        old_question_ids = []
+        if content_changed:
+            old_question_ids = list(self.filter(pk__in=[obj.pk for obj in objs]).values_list('pregunta_id', flat=True))
+        updated = super().bulk_update(objs, fields, **kwargs)
+        if content_changed:
+            self._invalidate_questions([*old_question_ids, *(obj.pregunta_id for obj in objs)])
+        return updated
+
+    def delete(self):
+        question_ids = list(self.values_list('pregunta_id', flat=True))
+        result = super().delete()
+        self._invalidate_questions(question_ids)
+        return result
 
 class Area(models.Model):
     nombre = models.CharField(max_length=100, unique=True)
@@ -111,6 +150,38 @@ class SubArea(models.Model):
     class Meta:
         verbose_name = 'Sub-área'
         verbose_name_plural = 'Sub-áreas'
+
+
+class ContextoQuerySet(models.QuerySet):
+    CONTENT_FIELDS = {'area', 'area_id', 'tipo', 'titulo', 'contenido', 'archivo', 'url_externa'}
+
+    def _invalidate_questions(self, context_ids):
+        question_ids = Pregunta.objects.filter(contexto_id__in=set(context_ids)).values_list('pk', flat=True)
+        Pregunta.objects.filter(pk__in=question_ids).update(
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+
+    def update(self, **kwargs):
+        content_changed = bool(self.CONTENT_FIELDS.intersection(kwargs))
+        context_ids = list(self.values_list('pk', flat=True)) if content_changed else []
+        updated = super().update(**kwargs)
+        if content_changed:
+            self._invalidate_questions(context_ids)
+        return updated
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        objs = list(objs)
+        content_changed = bool(self.CONTENT_FIELDS.intersection(fields))
+        updated = super().bulk_update(objs, fields, batch_size=batch_size)
+        if content_changed:
+            self._invalidate_questions(obj.pk for obj in objs)
+        return updated
+
+    def delete(self):
+        context_ids = list(self.values_list('pk', flat=True))
+        self._invalidate_questions(context_ids)
+        return super().delete()
 
 
 class Contexto(models.Model):
@@ -143,13 +214,74 @@ class Contexto(models.Model):
         null=True,
         help_text="URL alternativa para recursos externos"
     )
+    objects = ContextoQuerySet.as_manager()
 
     def __str__(self):
         return f"{self.area.nombre} - {self.tipo} - {self.titulo or 'Sin título'}"
 
+    def save(self, *args, **kwargs):
+        content_fields = {'area_id', 'tipo', 'titulo', 'contenido', 'archivo', 'url_externa'}
+        changed = not self.pk
+        if self.pk and not self._state.adding:
+            previous = type(self).objects.filter(pk=self.pk).values(*content_fields).first()
+            changed = bool(previous and any(previous[field] != getattr(self, field) for field in content_fields))
+        super().save(*args, **kwargs)
+        if changed:
+            Pregunta.objects.filter(contexto_id=self.pk).update(
+                eligibility_status='pending',
+                content_fingerprint='',
+            )
+
+    def delete(self, *args, **kwargs):
+        Pregunta.objects.filter(contexto_id=self.pk).update(
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+        return super().delete(*args, **kwargs)
+
     class Meta:
         verbose_name = 'Contexto'
         verbose_name_plural = 'Contextos'
+
+
+class PreguntaQuerySet(models.QuerySet):
+    CONTENT_FIELDS = {
+        'scope', 'origin', 'institution', 'institution_id', 'area', 'area_id',
+        'subarea', 'subarea_id', 'contexto', 'contexto_id', 'enunciado', 'tipo',
+        'dificultad', 'competencia', 'explicacion', 'imagen_url',
+    }
+
+    def _invalidate_eligibility(self, question_ids):
+        models.QuerySet.update(
+            self.model.objects.filter(pk__in=set(question_ids)),
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+
+    def update(self, **kwargs):
+        question_ids = list(self.values_list('pk', flat=True))
+        content_changed = bool(self.CONTENT_FIELDS.intersection(kwargs))
+        updated = super().update(**kwargs)
+        if content_changed:
+            self._invalidate_eligibility(question_ids)
+            if kwargs.get('active') is True:
+                models.QuerySet.update(
+                    self.model.objects.filter(pk__in=question_ids, scope='general'),
+                    active=False,
+                )
+        return updated
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        objs = list(objs)
+        content_changed = bool(self.CONTENT_FIELDS.intersection(fields))
+        updated = super().bulk_update(objs, fields, batch_size=batch_size)
+        if content_changed:
+            self._invalidate_eligibility(obj.pk for obj in objs)
+            models.QuerySet.update(
+                self.model.objects.filter(pk__in=[obj.pk for obj in objs], scope='general'),
+                active=False,
+            )
+        return updated
 
 
 class Pregunta(models.Model):
@@ -190,6 +322,58 @@ class Pregunta(models.Model):
         ('inferir', 'Inferir'),
         ('analizar', 'Analizar'),
     ]
+
+    SCOPE_CHOICES = [
+        ('general', 'Banco general'),
+        ('institutional', 'Banco institucional'),
+    ]
+    ORIGIN_CHOICES = [
+        ('official_import', 'Importación oficial'),
+        ('teacher', 'Docente'),
+        ('ai', 'Inteligencia artificial'),
+        ('other', 'Otra fuente autorizada'),
+    ]
+    INSTITUTIONAL_STATUS_CHOICES = [
+        ('pending', 'Pendiente'),
+        ('basic_validated', 'Validada básicamente'),
+        ('published', 'Publicada en la institución'),
+        ('rejected', 'Rechazada'),
+    ]
+
+    scope = models.CharField(max_length=16, choices=SCOPE_CHOICES, default='general')
+    origin = models.CharField(max_length=24, choices=ORIGIN_CHOICES, null=True, blank=True)
+    institution = models.ForeignKey(
+        'users.Institution',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='questions',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='authored_questions',
+    )
+    institutional_status = models.CharField(
+        max_length=20,
+        choices=INSTITUTIONAL_STATUS_CHOICES,
+        null=True,
+        blank=True,
+    )
+    eligibility_status = models.CharField(
+        max_length=16,
+        choices=[
+            ('pending', 'Pendiente'),
+            ('eligible', 'Elegible'),
+            ('rejected', 'Rechazada'),
+            ('review', 'Revisión requerida'),
+        ],
+        null=True,
+        blank=True,
+    )
+    content_fingerprint = models.CharField(max_length=64, blank=True, default='')
 
     # Relaciones
     area = models.ForeignKey(Area, on_delete=models.CASCADE, related_name='preguntas')
@@ -232,6 +416,11 @@ class Pregunta(models.Model):
         help_text="URL de imagen específica de la pregunta (si aplica)"
     )
     active = models.BooleanField(default=True)
+    shared_outside_institution = models.BooleanField(
+        default=False,
+        help_text="Autorización explícita de la institución propietaria para mostrarla fuera de ella. Requiere elegibilidad.",
+    )
+    objects = PreguntaQuerySet.as_manager()
     
     # Metadatos
     created_at = models.DateTimeField(auto_now_add=True)
@@ -241,6 +430,38 @@ class Pregunta(models.Model):
         if self.subarea:
             return f"{self.subarea.nombre} - {self.enunciado[:50]}"
         return f"{self.area.nombre} - {self.enunciado[:50]}"
+
+    def save(self, *args, **kwargs):
+        content_fields = {
+            'scope', 'origin', 'institution_id', 'area_id', 'subarea_id',
+            'enunciado', 'tipo', 'dificultad', 'competencia', 'explicacion',
+            'imagen_url', 'contexto_id',
+        }
+        if self.pk and not self._state.adding:
+            previous = type(self).objects.filter(pk=self.pk).values(*content_fields).first()
+            if previous and any(previous[field] != getattr(self, field) for field in content_fields):
+                self.eligibility_status = 'pending'
+                self.content_fingerprint = ''
+                self.shared_outside_institution = False
+                if self.scope == 'general' and self.active:
+                    self.active = False
+                if kwargs.get('update_fields') is not None:
+                    kwargs['update_fields'] = set(kwargs['update_fields']) | {
+                        'eligibility_status', 'content_fingerprint', 'shared_outside_institution',
+                    }
+                    if self.scope == 'general':
+                        kwargs['update_fields'].add('active')
+        super().save(*args, **kwargs)
+
+    @property
+    def evaluation_status(self):
+        evaluation = self.evaluaciones.order_by('-evaluada_at', '-id').first()
+        if not evaluation:
+            return 'not_evaluated'
+        from apps.preguntas.services.question_lifecycle import evaluation_content_digest
+        if evaluation.content_digest != evaluation_content_digest(self):
+            return 'stale'
+        return evaluation.decision
 
     def obtener_opciones_aleatorias(self):
         """
@@ -259,6 +480,32 @@ class Pregunta(models.Model):
         verbose_name = 'Pregunta'
         verbose_name_plural = 'Preguntas'
         ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                check=(
+                    models.Q(scope='general', institution__isnull=True)
+                    | models.Q(scope='institutional', institution__isnull=False)
+                ),
+                name='question_scope_institution_consistent',
+            ),
+            models.CheckConstraint(
+                check=(
+                    models.Q(scope='general')
+                    | models.Q(scope='institutional', origin='teacher', origin__isnull=False)
+                ),
+                name='institutional_question_teacher_origin',
+            ),
+            models.UniqueConstraint(
+                fields=['content_fingerprint'],
+                condition=models.Q(scope='general') & ~models.Q(content_fingerprint=''),
+                name='unique_general_question_fingerprint',
+            ),
+            models.UniqueConstraint(
+                fields=['institution', 'content_fingerprint'],
+                condition=models.Q(scope='institutional') & ~models.Q(content_fingerprint=''),
+                name='unique_institution_question_fingerprint',
+            ),
+        ]
 
 
 class OpcionRespuesta(models.Model):
@@ -297,6 +544,32 @@ class OpcionRespuesta(models.Model):
 
     objects = OpcionRespuestaQuerySet.as_manager()
 
+    def save(self, *args, **kwargs):
+        changed = True
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                'pregunta_id', 'texto', 'es_correcta', 'orden',
+            ).first()
+            changed = bool(previous and any(
+                previous[field] != getattr(self, field)
+                for field in ('pregunta_id', 'texto', 'es_correcta', 'orden')
+            ))
+        super().save(*args, **kwargs)
+        if changed:
+            Pregunta.objects.filter(pk=self.pregunta_id).update(
+                eligibility_status='pending',
+                content_fingerprint='',
+            )
+
+    def delete(self, *args, **kwargs):
+        question_id = self.pregunta_id
+        result = super().delete(*args, **kwargs)
+        Pregunta.objects.filter(pk=question_id).update(
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+        return result
+
     @classmethod
     def diagnostic_error_types(cls):
         return {value for value, _ in ERROR_DIAGNOSIS_CHOICES}
@@ -304,7 +577,7 @@ class OpcionRespuesta(models.Model):
     def validate_diagnostic_mapping(self, validator):
         if not validator or not validator.is_authenticated:
             raise ValidationError('La validación requiere un usuario autenticado.')
-        if not (validator.is_staff or validator.is_superuser):
+        if not validator.is_superuser:
             raise ValidationError('Solo un administrador autorizado puede validar mapeos de distractores.')
         if self.es_correcta:
             raise ValidationError('Solo se pueden mapear distractores incorrectos.')
@@ -415,13 +688,13 @@ class OpcionRespuesta(models.Model):
         ordering = ['orden', 'id']
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(diagnostic_error_type__in=[''] + [
+                check=models.Q(diagnostic_error_type__in=[''] + [
                     value for value, _ in ERROR_DIAGNOSIS_CHOICES
                 ]),
                 name='diagnostic_mapping_category_in_taxonomy',
             ),
             models.CheckConstraint(
-                condition=(
+                check=(
                     (
                         models.Q(diagnostic_mapping_validated=False)
                         & models.Q(diagnostic_validated_at__isnull=True)
@@ -500,6 +773,36 @@ class SesionEntrenamiento(models.Model):
         ordering = ['-creada_at']
 
 
+class PreguntaIAQuerySet(models.QuerySet):
+    CONTENT_FIELDS = {
+        'area', 'area_id', 'debilidad_objetivo', 'enunciado', 'dificultad',
+        'pista', 'ejemplo', 'explicacion',
+    }
+
+    def _invalidate_eligibility(self, question_ids):
+        models.QuerySet.update(
+            self.model.objects.filter(pk__in=set(question_ids)),
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+
+    def update(self, **kwargs):
+        content_changed = bool(self.CONTENT_FIELDS.intersection(kwargs))
+        question_ids = list(self.values_list('pk', flat=True)) if content_changed else []
+        updated = super().update(**kwargs)
+        if content_changed:
+            self._invalidate_eligibility(question_ids)
+        return updated
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        objs = list(objs)
+        content_changed = bool(self.CONTENT_FIELDS.intersection(fields))
+        updated = super().bulk_update(objs, fields, batch_size=batch_size)
+        if content_changed:
+            self._invalidate_eligibility(obj.pk for obj in objs)
+        return updated
+
+
 class PreguntaIA(models.Model):
     """
     Pregunta dinámica generada por IA para refuerzo personalizado.
@@ -552,15 +855,99 @@ class PreguntaIA(models.Model):
         default='pendiente'
     )
     promocionada = models.BooleanField(default=False)
+    eligibility_status = models.CharField(
+        max_length=16,
+        choices=[
+            ('pending', 'Pendiente'),
+            ('eligible', 'Elegible'),
+            ('rejected', 'Rechazada'),
+            ('review', 'Revisión requerida'),
+        ],
+        null=True,
+        blank=True,
+    )
+    content_fingerprint = models.CharField(max_length=64, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
+    objects = PreguntaIAQuerySet.as_manager()
 
     def __str__(self):
         return f"PreguntaIA - {self.usuario.username} - {self.debilidad_objetivo} - {self.enunciado[:50]}"
+
+    def save(self, *args, **kwargs):
+        content_fields = {
+            'area_id', 'debilidad_objetivo', 'enunciado', 'dificultad',
+            'pista', 'ejemplo', 'explicacion',
+        }
+        if self.pk and not self._state.adding:
+            previous = type(self).objects.filter(pk=self.pk).values(*content_fields).first()
+            if previous and any(previous[field] != getattr(self, field) for field in content_fields):
+                self.eligibility_status = 'pending'
+                self.content_fingerprint = ''
+                if kwargs.get('update_fields') is not None:
+                    kwargs['update_fields'] = set(kwargs['update_fields']) | {
+                        'eligibility_status', 'content_fingerprint',
+                    }
+        super().save(*args, **kwargs)
+
+    @property
+    def evaluation_status(self):
+        evaluation = self.evaluaciones.order_by('-evaluada_at', '-id').first()
+        if not evaluation:
+            return 'not_evaluated'
+        from apps.preguntas.services.question_lifecycle import evaluation_content_digest
+        if evaluation.content_digest != evaluation_content_digest(self):
+            return 'stale'
+        return evaluation.decision
 
     class Meta:
         verbose_name = 'Pregunta IA'
         verbose_name_plural = 'Preguntas IA'
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['usuario', 'content_fingerprint'],
+                condition=~models.Q(content_fingerprint=''),
+                name='unique_personal_ai_question_fingerprint',
+            ),
+        ]
+
+
+class OpcionRespuestaIAQuerySet(models.QuerySet):
+    def _invalidate_questions(self, question_ids):
+        PreguntaIA.objects.filter(pk__in=set(question_ids)).update(
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+
+    def update(self, **kwargs):
+        question_ids = list(self.values_list('pregunta_ia_id', flat=True))
+        if 'pregunta_ia_id' in kwargs:
+            question_ids.append(kwargs['pregunta_ia_id'])
+        updated = super().update(**kwargs)
+        self._invalidate_questions(question_ids)
+        return updated
+
+    def bulk_create(self, objs, **kwargs):
+        objs = list(objs)
+        inserted = super().bulk_create(objs, **kwargs)
+        self._invalidate_questions(obj.pregunta_ia_id for obj in objs)
+        return inserted
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        objs = list(objs)
+        question_ids = list(self.filter(pk__in=[obj.pk for obj in objs]).values_list(
+            'pregunta_ia_id', flat=True,
+        ))
+        question_ids.extend(obj.pregunta_ia_id for obj in objs)
+        updated = super().bulk_update(objs, fields, batch_size=batch_size)
+        self._invalidate_questions(question_ids)
+        return updated
+
+    def delete(self):
+        question_ids = list(self.values_list('pregunta_ia_id', flat=True))
+        result = super().delete()
+        self._invalidate_questions(question_ids)
+        return result
 
 
 class OpcionRespuestaIA(models.Model):
@@ -574,6 +961,33 @@ class OpcionRespuestaIA(models.Model):
     )
     texto = models.TextField()
     es_correcta = models.BooleanField(default=False)
+    objects = OpcionRespuestaIAQuerySet.as_manager()
+
+    def save(self, *args, **kwargs):
+        changed = True
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values(
+                'pregunta_ia_id', 'texto', 'es_correcta',
+            ).first()
+            changed = bool(previous and any(
+                previous[field] != getattr(self, field)
+                for field in ('pregunta_ia_id', 'texto', 'es_correcta')
+            ))
+        super().save(*args, **kwargs)
+        if changed:
+            PreguntaIA.objects.filter(pk=self.pregunta_ia_id).update(
+                eligibility_status='pending',
+                content_fingerprint='',
+            )
+
+    def delete(self, *args, **kwargs):
+        question_id = self.pregunta_ia_id
+        result = super().delete(*args, **kwargs)
+        PreguntaIA.objects.filter(pk=question_id).update(
+            eligibility_status='pending',
+            content_fingerprint='',
+        )
+        return result
 
     def __str__(self):
         return f"{self.texto[:50]} - {'✓' if self.es_correcta else '✗'}"
@@ -587,7 +1001,16 @@ class IncorporacionPreguntaIA(models.Model):
     pregunta_ia = models.OneToOneField(
         PreguntaIA,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name='incorporacion',
+    )
+    pregunta_origen = models.OneToOneField(
+        Pregunta,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='promocion_general',
     )
     pregunta = models.OneToOneField(
         Pregunta,
@@ -599,11 +1022,99 @@ class IncorporacionPreguntaIA(models.Model):
     class Meta:
         verbose_name = 'Incorporación de pregunta IA'
         verbose_name_plural = 'Incorporaciones de preguntas IA'
+        constraints = [
+            models.CheckConstraint(
+                check=(
+                    models.Q(pregunta_ia__isnull=False, pregunta_origen__isnull=True)
+                    | models.Q(pregunta_ia__isnull=True, pregunta_origen__isnull=False)
+                ),
+                name='incorporation_exactly_one_source',
+            ),
+        ]
+
+
+class RegistroAuditoriaQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError('Los registros de auditoría no se pueden modificar.')
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError('Los registros de auditoría no se pueden modificar.')
+
+    def delete(self):
+        raise ValidationError('Los registros de auditoría no se pueden eliminar.')
+
+    def bulk_create(self, objs, *args, **kwargs):
+        # Los registros se crean con save() para que pasen por las validaciones del modelo.
+        raise ValidationError('Los registros de auditoría solo se pueden crear con save().')
+
+
+class RegistroAuditoriaPregunta(models.Model):
+    ACCION_COMPARTIR = 'compartir'
+    ACCION_RETIRAR_COMPARTIR = 'retirar_compartir'
+    ACCION_PROMOCION = 'promocion'
+    ACCIONES = [
+        (ACCION_COMPARTIR, 'Compartir fuera de la institución'),
+        (ACCION_RETIRAR_COMPARTIR, 'Retirar compartir'),
+        (ACCION_PROMOCION, 'Promoción al banco oficial'),
+    ]
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='registros_auditoria_preguntas',
+    )
+    accion = models.CharField(max_length=32, choices=ACCIONES)
+    pregunta = models.ForeignKey(
+        Pregunta,
+        on_delete=models.PROTECT,
+        related_name='registros_auditoria',
+    )
+    detalle = models.JSONField(default=dict, blank=True)
+    creada_at = models.DateTimeField(auto_now_add=True)
+
+    objects = RegistroAuditoriaQuerySet.as_manager()
+
+    class Meta:
+        ordering = ['-creada_at', '-id']
+        verbose_name = 'Registro de auditoría de pregunta'
+        verbose_name_plural = 'Registros de auditoría de preguntas'
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValidationError('Los registros de auditoría no se pueden modificar.')
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Los registros de auditoría no se pueden eliminar.')
 
 
 class EvaluacionPreguntaIAQuerySet(models.QuerySet):
     def update(self, **kwargs):
         raise ValidationError('Las evaluaciones históricas no se pueden modificar.')
+
+    def bulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts=False,
+        update_conflicts=False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        if update_conflicts:
+            raise ValidationError('bulk_create(update_conflicts=True) está prohibido para evaluaciones históricas.')
+        objs = list(objs)
+        for obj in objs:
+            obj.provenance_contract_version = obj.PROVENANCE_CONTRACT_VERSION
+            obj.full_clean()
+        return super().bulk_create(
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
 
     def bulk_update(self, objs, fields, batch_size=None):
         raise ValidationError('Las evaluaciones históricas no se pueden modificar.')
@@ -613,9 +1124,20 @@ class EvaluacionPreguntaIAQuerySet(models.QuerySet):
 
 
 class EvaluacionPreguntaIA(models.Model):
+    PROVENANCE_CONTRACT_VERSION = 1
+
     pregunta_ia = models.ForeignKey(
         PreguntaIA,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='evaluaciones',
+    )
+    pregunta = models.ForeignKey(
+        Pregunta,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name='evaluaciones',
     )
     evaluada_at = models.DateTimeField(auto_now_add=True)
@@ -655,9 +1177,32 @@ class EvaluacionPreguntaIA(models.Model):
     curricular_policy_version = models.CharField(max_length=64, blank=True, default='')
     duplicados_policy_version = models.CharField(max_length=64, blank=True, default='')
     elegibilidad_policy_version = models.CharField(max_length=64, blank=True, default='')
+    evaluator_type = models.CharField(
+        max_length=20,
+        choices=EVALUATOR_TYPE_CHOICES,
+        default='ai',
+        help_text='Tipo de evaluador que emitió la decisión: determinista, IA o revisión humana.',
+    )
     evaluator_version = models.CharField(max_length=64)
+    evaluator_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='evaluaciones_pregunta_ia',
+    )
+    evaluator_provider = models.CharField(max_length=64, blank=True, default='')
+    evaluator_model = models.CharField(max_length=128, blank=True, default='')
+    evaluator_component = models.CharField(max_length=128, blank=True, default='')
+    provenance_contract_version = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        editable=False,
+    )
     content_digest = models.CharField(
         max_length=64,
+        blank=True,
+        default='',
         help_text=(
             'SHA-256 hexadecimal del JSON canónico UTF-8 con claves ordenadas '
             'y formato compacto de enunciado y opciones IA ordenadas por ID; '
@@ -673,46 +1218,173 @@ class EvaluacionPreguntaIA(models.Model):
         ordering = ['-evaluada_at', '-id']
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(decision__in=[
+                check=(
+                    models.Q(pregunta_ia__isnull=False, pregunta__isnull=True)
+                    | models.Q(pregunta_ia__isnull=True, pregunta__isnull=False)
+                ),
+                name='eval_pregunta_ia_exactly_one_source',
+            ),
+            models.CheckConstraint(
+                check=models.Q(decision__in=[
                     value for value, _ in EVALUATION_DECISION_CHOICES
                 ]),
                 name='eval_pregunta_ia_decision_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(resultado_estructural__in=[
+                check=models.Q(resultado_estructural__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_estructural_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(resultado_determinista__in=[
+                check=models.Q(resultado_determinista__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_determinista_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(resultado_pedagogico__in=[
+                check=models.Q(resultado_pedagogico__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_pedagogico_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(resultado_curricular__in=[
+                check=models.Q(resultado_curricular__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_curricular_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(resultado_duplicados__in=[
+                check=models.Q(resultado_duplicados__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_duplicados_valid',
             ),
+            models.CheckConstraint(
+                check=(
+                    models.Q(content_digest='')
+                    | models.Q(content_digest__regex=r'^[0-9A-Fa-f]{64}$')
+                ),
+                name='eval_pregunta_ia_content_digest_format',
+            ),
+            models.CheckConstraint(
+                check=(
+                    ~models.Q(decision='approved')
+                    | (
+                        models.Q(resultado_estructural='approved')
+                        & models.Q(resultado_determinista='approved')
+                        & models.Q(resultado_pedagogico='approved')
+                        & (
+                            models.Q(resultado_curricular='approved')
+                            | models.Q(resultado_curricular='not_applicable')
+                        )
+                        & models.Q(resultado_duplicados='approved')
+                    )
+                ),
+                name='eval_pregunta_ia_approved_decision_coherent',
+            ),
+            models.CheckConstraint(
+                check=(
+                    ~models.Q(decision='rejected')
+                    | (
+                        models.Q(resultado_estructural='rejected')
+                        | models.Q(resultado_determinista='rejected')
+                        | models.Q(resultado_pedagogico='rejected')
+                        | models.Q(resultado_curricular='rejected')
+                        | models.Q(resultado_duplicados='rejected')
+                    )
+                ),
+                name='eval_pregunta_ia_rejected_decision_coherent',
+            ),
+            models.CheckConstraint(
+                check=(
+                    models.Q(provenance_contract_version__isnull=True)
+                    | (
+                        models.Q(provenance_contract_version=1)
+                        & (
+                            (
+                                models.Q(evaluator_type='human')
+                                & models.Q(evaluator_user__isnull=False)
+                            )
+                            | (
+                                models.Q(evaluator_type='ai')
+                                & models.Q(evaluator_provider__regex=r'\S')
+                                & models.Q(evaluator_model__regex=r'\S')
+                            )
+                            | (
+                                models.Q(evaluator_type='deterministic')
+                                & models.Q(evaluator_component__regex=r'\S')
+                            )
+                        )
+                    )
+                ),
+                name='eval_pregunta_ia_provenance_contract_valid',
+            ),
         ]
+
+    def clean(self):
+        super().clean()
+        if self.content_digest and not re.fullmatch(r'[0-9A-Fa-f]{64}', self.content_digest):
+            raise ValidationError({'content_digest': 'El digest debe ser un SHA-256 hexadecimal válido de 64 caracteres.'})
+
+        self.evaluator_provider = self.evaluator_provider.strip()
+        self.evaluator_model = self.evaluator_model.strip()
+        self.evaluator_component = self.evaluator_component.strip()
+
+        if self.provenance_contract_version == self.PROVENANCE_CONTRACT_VERSION:
+            if self.evaluator_type == 'human' and not self.evaluator_user_id:
+                raise ValidationError({'evaluator_user': 'La evaluación humana requiere un usuario evaluador.'})
+            if self.evaluator_type == 'ai':
+                if not self.evaluator_provider:
+                    raise ValidationError({'evaluator_provider': 'La evaluación IA requiere un proveedor no vacío.'})
+                if not self.evaluator_model:
+                    raise ValidationError({'evaluator_model': 'La evaluación IA requiere un modelo no vacío.'})
+            if self.evaluator_type == 'deterministic' and not self.evaluator_component:
+                raise ValidationError({'evaluator_component': 'La evaluación determinista requiere un componente no vacío.'})
+        elif self.provenance_contract_version is not None:
+            raise ValidationError({'provenance_contract_version': 'La versión del contrato de procedencia no es compatible.'})
+
+        if self.decision == 'approved':
+            conditions = {
+                'resultado_estructural': 'approved',
+                'resultado_determinista': 'approved',
+                'resultado_pedagogico': 'approved',
+                'resultado_curricular': 'approved',
+                'resultado_duplicados': 'approved',
+            }
+            if self.resultado_curricular == 'not_applicable':
+                del conditions['resultado_curricular']
+            mismatches = [field for field, expected in conditions.items() if getattr(self, field) != expected]
+            if mismatches:
+                raise ValidationError({'decision': 'Una decisión approved exige que todas las dimensiones obligatorias estén aprobadas o, en el caso curricular, no aplicables.'})
+
+            required_policy_versions = [
+                'calidad_policy_version',
+                'curricular_policy_version',
+                'duplicados_policy_version',
+                'elegibilidad_policy_version',
+            ]
+            for field_name in required_policy_versions:
+                value = str(getattr(self, field_name) or '').strip()
+                if not value:
+                    raise ValidationError({field_name: 'Una decisión approved debe incluir la versión de la política aplicada.'})
+
+        if self.decision == 'rejected':
+            rejected_dimensions = [
+                self.resultado_estructural,
+                self.resultado_determinista,
+                self.resultado_pedagogico,
+                self.resultado_curricular,
+                self.resultado_duplicados,
+            ]
+            if 'rejected' not in rejected_dimensions:
+                raise ValidationError({'decision': 'Una evaluación rechazada debe incluir al menos una dimensión rechazada.'})
 
     def save(self, *args, **kwargs):
         if not self._state.adding:
             raise ValidationError('Las evaluaciones históricas no se pueden modificar.')
+        self.provenance_contract_version = self.PROVENANCE_CONTRACT_VERSION
+        self.full_clean()
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):

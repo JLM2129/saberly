@@ -143,7 +143,7 @@ class LearningObservation(models.Model):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(diagnosis_processing_status__in=[
+                check=models.Q(diagnosis_processing_status__in=[
                     'not_required', 'pending', 'completed', 'failed',
                 ]),
                 name='learning_observation_diagnosis_processing_status_valid',
@@ -196,15 +196,15 @@ class ErrorDiagnosis(models.Model):
         ordering = ['-created_at', 'id']
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(error_type__in=[value for value, _ in ERROR_DIAGNOSIS_CHOICES]),
+                check=models.Q(error_type__in=[value for value, _ in ERROR_DIAGNOSIS_CHOICES]),
                 name='error_diagnosis_type_in_taxonomy',
             ),
             models.CheckConstraint(
-                condition=models.Q(status__in=['pending', 'confirmed', 'refuted']),
+                check=models.Q(status__in=['pending', 'confirmed', 'refuted']),
                 name='error_diagnosis_status_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(source='validated_option_mapping'),
+                check=models.Q(source='validated_option_mapping'),
                 name='error_diagnosis_source_valid',
             ),
         ]
@@ -273,15 +273,15 @@ class ErrorDiagnosisReviewEvent(models.Model):
         ordering = ['reviewed_at', 'id']
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(previous_status__in=['pending', 'confirmed', 'refuted']),
+                check=models.Q(previous_status__in=['pending', 'confirmed', 'refuted']),
                 name='diagnosis_review_previous_status_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(new_status__in=['confirmed', 'refuted']),
+                check=models.Q(new_status__in=['confirmed', 'refuted']),
                 name='diagnosis_review_new_status_valid',
             ),
             models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(previous_status='pending', new_status__in=['confirmed', 'refuted'])
                     | models.Q(previous_status='confirmed', new_status='refuted')
                     | models.Q(previous_status='refuted', new_status='confirmed')
@@ -289,7 +289,7 @@ class ErrorDiagnosisReviewEvent(models.Model):
                 name='diagnosis_review_transition_valid',
             ),
             models.CheckConstraint(
-                condition=~models.Q(justification=''),
+                check=~models.Q(justification=''),
                 name='diagnosis_review_justification_nonempty',
             ),
         ]

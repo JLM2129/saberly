@@ -2,7 +2,16 @@ import React, { useState, useEffect } from 'react';
 import { formatImageUrl } from '../utils/url';
 import './TeacherAnalytics.css';
 
+import { requestAuthorizedJson } from '../services/authorizedJson';
+
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8001/api').replace(/\/$/, '');
+
+// Distingue 403, error de servidor, respuesta no válida, conexión y timeout para no confundirlos con "sin registros".
+function fetchAuthorizedJson(path) {
+    return requestAuthorizedJson(`${API_URL}${path}`, {
+        token: localStorage.getItem('access_token'),
+    });
+}
 
 export default function TeacherAnalytics({ user }) {
     const [activeTab, setActiveTab] = useState('overview'); // 'overview' | 'student360' | 'workshop' | 'adminGlobal'
@@ -26,6 +35,11 @@ export default function TeacherAnalytics({ user }) {
     // Estado Admin Global Saberly
     const [adminMacroData, setAdminMacroData] = useState(null);
 
+    // Errores por sección (no se mezclan con listas vacías ni con null)
+    const [studentsError, setStudentsError] = useState(null);
+    const [student360Error, setStudent360Error] = useState(null);
+    const [macroError, setMacroError] = useState(null);
+
     useEffect(() => {
         fetchDashboardData();
         fetchStudentsList();
@@ -44,22 +58,11 @@ export default function TeacherAnalytics({ user }) {
         setLoading(true);
         setError(null);
         try {
-            const token = localStorage.getItem('access_token');
-            let url = `${API_URL}/estadisticas/docente/dashboard-general/`;
-            if (selectedGrade) url += `?grade=${encodeURIComponent(selectedGrade)}`;
-
-            const res = await fetch(url, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-
-            if (!res.ok) {
-                const errData = await res.json();
-                throw new Error(errData.error || 'No se pudo cargar la analítica del colegio.');
-            }
-
-            const data = await res.json();
+            const query = selectedGrade ? `?grade=${encodeURIComponent(selectedGrade)}` : '';
+            const data = await fetchAuthorizedJson(`/estadisticas/docente/dashboard-general/${query}`);
             setDashboardData(data);
         } catch (e) {
+            setDashboardData(null);
             setError(e.message);
         } finally {
             setLoading(false);
@@ -67,55 +70,38 @@ export default function TeacherAnalytics({ user }) {
     };
 
     const fetchStudentsList = async () => {
+        setStudentsError(null);
         try {
-            const token = localStorage.getItem('access_token');
-            let url = `${API_URL}/estadisticas/docente/estudiantes/`;
-            if (selectedGrade) url += `?grade=${encodeURIComponent(selectedGrade)}`;
-
-            const res = await fetch(url, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-
-            if (res.ok) {
-                const data = await res.json();
-                setStudentsList(data.estudiantes || []);
-            }
+            const query = selectedGrade ? `?grade=${encodeURIComponent(selectedGrade)}` : '';
+            const data = await fetchAuthorizedJson(`/estadisticas/docente/estudiantes/${query}`);
+            setStudentsList(data.estudiantes || []);
         } catch (e) {
-            console.error('Error cargando lista de estudiantes:', e);
+            setStudentsList([]);
+            setStudentsError(e.message);
         }
     };
 
     const fetchStudent360 = async (studentId) => {
         setLoadingStudent(true);
+        setStudent360Error(null);
+        setStudent360Data(null);
         try {
-            const token = localStorage.getItem('access_token');
-            const res = await fetch(`${API_URL}/estadisticas/docente/estudiantes/${studentId}/`, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setStudent360Data(data);
-            } else {
-                setStudent360Data(null);
-            }
+            const data = await fetchAuthorizedJson(`/estadisticas/docente/estudiantes/${studentId}/`);
+            setStudent360Data(data);
         } catch (e) {
-            console.error('Error cargando ficha 360:', e);
+            setStudent360Error(e.message);
         } finally {
             setLoadingStudent(false);
         }
     };
 
     const fetchAdminMacroData = async () => {
+        setMacroError(null);
         try {
-            const token = localStorage.getItem('access_token');
-            const res = await fetch(`${API_URL}/estadisticas/admin/macro-dashboard/`, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-            if (res.ok) {
-                setAdminMacroData(await res.json());
-            }
+            setAdminMacroData(await fetchAuthorizedJson('/estadisticas/admin/macro-dashboard/'));
         } catch (e) {
-            console.error('Error cargando macro analítica:', e);
+            setAdminMacroData(null);
+            setMacroError(e.message);
         }
     };
 
@@ -391,12 +377,21 @@ export default function TeacherAnalytics({ user }) {
                             ))}
                         </select>
                     </div>
+                    {studentsError && (
+                        <p role="alert" style={{ color: '#f87171', padding: '0.5rem 0' }}>
+                            ⚠️ No se pudo cargar la lista de estudiantes: {studentsError}
+                        </p>
+                    )}
 
                     {loadingStudent ? (
                         <div style={{ textAlign: 'center', padding: '2rem' }}>Cargando ficha del estudiante...</div>
                     ) : !selectedStudentId ? (
                         <p style={{ color: '#94a3b8', textAlign: 'center', padding: '2rem' }}>
                             Por favor selecciona un estudiante del listado superior para ver su diagnóstico pedagógico completo.
+                        </p>
+                    ) : student360Error ? (
+                        <p role="alert" style={{ color: '#f87171', textAlign: 'center', padding: '2rem' }}>
+                            ⚠️ No se pudo cargar la ficha del estudiante: {student360Error}
                         </p>
                     ) : student360Data ? (
                         <>
@@ -546,6 +541,12 @@ export default function TeacherAnalytics({ user }) {
             {/* ════════════════════════════════════════════════════════════
                 TAB 4: MACRO-ANALÍTICA GLOBAL SABERLY (ADMIN)
             ════════════════════════════════════════════════════════════ */}
+            {activeTab === 'adminGlobal' && !adminMacroData && macroError && (
+                <p role="alert" style={{ color: '#f87171', padding: '1rem' }}>
+                    ⚠️ No se pudo cargar la macro analítica: {macroError}
+                </p>
+            )}
+
             {activeTab === 'adminGlobal' && adminMacroData && (
                 <div className="glass-panel">
                     <h3 style={{ color: '#fde047' }}>🌐 Macro-Analítica Nacional y Salud de Plataforma</h3>

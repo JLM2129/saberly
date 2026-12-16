@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='opcionrespuesta',
             constraint=models.CheckConstraint(
-                condition=(
+                check=(
                     Q(
                         diagnostic_mapping_validated=False,
                         diagnostic_validated_by__isnull=True,

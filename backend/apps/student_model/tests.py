@@ -17,6 +17,7 @@ from apps.preguntas.models import (
 )
 from apps.simulacros.models import DetalleSimulacro, Simulacro
 from apps.tutor.ai_service import TutorAI
+from apps.users.models import Institution, InstitutionMembership
 from .models import ErrorDiagnosis, ErrorDiagnosisReviewEvent, LearningObservation, StudentSkillState
 from .curricular_metadata import resolve_curricular_metadata
 from .services import StudentModelService
@@ -32,7 +33,7 @@ class StudentModelTests(TestCase):
         self.student = User.objects.create_user(email='model.student@test.com', password='password123')
         self.other_student = User.objects.create_user(email='model.other@test.com', password='password123')
         self.validator = User.objects.create_user(
-            email='mapping.validator@test.com', password='password123', is_staff=True,
+            email='mapping.validator@test.com', password='password123', is_staff=True, is_superuser=True,
         )
         self.client.force_authenticate(user=self.student)
         self.area = Area.objects.create(nombre='Matemáticas')
@@ -58,6 +59,10 @@ class StudentModelTests(TestCase):
             response_time_ms=1200,
             observed_at=timezone.now() - timedelta(minutes=minutes_ago, days=days_ago),
         )
+
+    def link_institution(self, user, role, name='Colegio Norte'):
+        institution, _ = Institution.objects.get_or_create(name=name)
+        InstitutionMembership.objects.create(institution=institution, user=user, role=role)
 
     def finalize_official_answer(self, question, option):
         simulacro = Simulacro.objects.create(usuario=self.student)
@@ -681,7 +686,7 @@ class StudentModelTests(TestCase):
         self.assertIsNone(ProgresoDebilidad.objects.get(usuario=self.student).historial_recuperacion[-1]['tipo_error'])
 
     def test_offline_retry_keeps_one_mapped_diagnosis(self):
-        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Offline mapped distractor')
+        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Offline mapped distractor', eligibility_status='eligible')
         correct = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         wrong = self.create_validated_option(
             question,
@@ -716,7 +721,7 @@ class StudentModelTests(TestCase):
         self.assertEqual(diagnosis.error_type, 'concept_confusion')
 
     def test_offline_failed_hypothesis_recovers_without_recounting_response(self):
-        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Recover offline diagnosis')
+        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Recover offline diagnosis', eligibility_status='eligible')
         correct = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         wrong = self.create_validated_option(
             question, 'Mapped wrong option', 'procedure_calculation',
@@ -798,6 +803,7 @@ class StudentModelTests(TestCase):
     def test_same_school_teacher_can_review_and_other_school_teacher_cannot(self):
         self.student.school = 'Colegio Norte'
         self.student.save(update_fields=['school'])
+        self.link_institution(self.student, 'student')
         question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Teacher reviewed diagnosis')
         wrong = self.create_validated_option(
             question, 'Mapped option', 'interpretation',
@@ -812,6 +818,7 @@ class StudentModelTests(TestCase):
             email='review.teacher@test.com', password='password123', is_teacher=True,
             school=' colegio norte ',
         )
+        self.link_institution(teacher, 'teacher')
         outsider = User.objects.create_user(
             email='outsider.teacher@test.com', password='password123', is_teacher=True,
             school='Colegio Sur',
@@ -897,6 +904,7 @@ class StudentModelTests(TestCase):
     def test_teacher_cannot_refute_a_diagnosis_from_another_school(self):
         self.student.school = 'Colegio Norte'
         self.student.save(update_fields=['school'])
+        self.link_institution(self.student, 'student')
         question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Refuted diagnosis')
         wrong = self.create_validated_option(
             question, 'Mapped option', 'attention',
@@ -908,6 +916,7 @@ class StudentModelTests(TestCase):
             email='refute.teacher@test.com', password='password123', is_teacher=True,
             school='Colegio Norte',
         )
+        self.link_institution(teacher, 'teacher')
         self.client.force_authenticate(user=teacher)
 
         response = self.client.patch(
@@ -923,6 +932,7 @@ class StudentModelTests(TestCase):
     def test_review_compare_and_swap_loser_returns_conflict_without_event(self):
         self.student.school = 'Colegio Norte'
         self.student.save(update_fields=['school'])
+        self.link_institution(self.student, 'student')
         question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Review race')
         option = self.create_validated_option(
             question, 'Mapped option', 'conceptual', 'Rationale used for review race test.',
@@ -933,6 +943,7 @@ class StudentModelTests(TestCase):
             email='race.teacher@test.com', password='password123', is_teacher=True,
             school='Colegio Norte',
         )
+        self.link_institution(teacher, 'teacher')
         self.client.force_authenticate(user=teacher)
 
         with patch('django.db.models.query.QuerySet.update', return_value=0):
@@ -1013,7 +1024,7 @@ class StudentModelTests(TestCase):
 
     def test_offline_sync_first_and_repeated_posts_are_idempotent(self):
         question = Pregunta.objects.create(
-            area=self.area, subarea=self.subarea, enunciado='Offline question',
+            area=self.area, subarea=self.subarea, enunciado='Offline question', eligibility_status='eligible',
         )
         correct = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         wrong = OpcionRespuesta.objects.create(pregunta=question, texto='Incorrecta', es_correcta=False)
@@ -1048,7 +1059,7 @@ class StudentModelTests(TestCase):
         self.assertEqual(LearningObservation.objects.filter(source_type='simulacro').count(), 1)
 
     def test_two_client_ids_create_distinct_simulations_for_same_user(self):
-        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Repeatable question')
+        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Repeatable question', eligibility_status='eligible')
         correct = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         payload = {
             'puntaje': 100,
@@ -1080,7 +1091,7 @@ class StudentModelTests(TestCase):
 
     def test_offline_simulation_with_multiple_questions_does_not_duplicate_details(self):
         questions = [
-            Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado=f'Offline multi {index}')
+            Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado=f'Offline multi {index}', eligibility_status='eligible')
             for index in range(3)
         ]
         details = []
@@ -1099,7 +1110,7 @@ class StudentModelTests(TestCase):
         self.assertEqual(LearningObservation.objects.filter(source_type='simulacro').count(), 3)
 
     def test_offline_retry_repairs_missing_observation_without_duplicating_detail(self):
-        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Recover observation')
+        question = Pregunta.objects.create(area=self.area, subarea=self.subarea, enunciado='Recover observation', eligibility_status='eligible')
         option = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         payload = {
             'client_simulation_id': str(uuid4()),
@@ -1125,7 +1136,7 @@ class StudentModelTests(TestCase):
 
     def test_offline_sync_uses_official_correctness_not_client_result(self):
         question = Pregunta.objects.create(
-            area=self.area, subarea=self.subarea, enunciado='Offline integrity question',
+            area=self.area, subarea=self.subarea, enunciado='Offline integrity question', eligibility_status='eligible',
         )
         correct = OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
         wrong = OpcionRespuesta.objects.create(pregunta=question, texto='Incorrecta', es_correcta=False)
@@ -1186,6 +1197,75 @@ class StudentModelTests(TestCase):
         self.client.force_authenticate(user=teacher)
         teacher_read = self.client.get(f'/api/estadisticas/student-model/{self.state.skill_key}/')
         self.assertEqual(teacher_read.status_code, 404)
+
+    def create_private_diagnosis(self):
+        question = Pregunta.objects.create(
+            area=self.area, subarea=self.subarea, enunciado='Diagnóstico privado de prueba',
+        )
+        wrong = self.create_validated_option(
+            question, 'Opción mapeada', 'attention',
+            'Validación explícita limitada a este distractor.',
+        )
+        self.client.force_authenticate(user=self.student)
+        self.finalize_official_answer(question, wrong)
+        return ErrorDiagnosis.objects.get()
+
+    def test_superuser_without_explicit_grant_cannot_read_or_review_private_diagnoses(self):
+        diagnosis = self.create_private_diagnosis()
+        superuser = User.objects.create_user(
+            email='model.superuser@test.com', password='password123', is_superuser=True, is_staff=True,
+        )
+        self.client.force_authenticate(user=superuser)
+        listing = self.client.get('/api/estadisticas/student-model/diagnoses/')
+        review = self.client.patch(
+            f'/api/estadisticas/student-model/diagnoses/{diagnosis.id}/review/',
+            {'status': 'confirmed', 'review_note': 'Intento de superusuario.'},
+            format='json',
+        )
+
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.data, [])
+        self.assertNotIn('Diagnóstico privado de prueba', str(listing.data))
+        self.assertEqual(review.status_code, 404)
+        diagnosis.refresh_from_db()
+        self.assertEqual(diagnosis.status, 'pending')
+        self.assertFalse(diagnosis.review_events.exists())
+
+    def test_teacher_without_membership_is_denied_private_diagnoses(self):
+        diagnosis = self.create_private_diagnosis()
+        teacher = User.objects.create_user(
+            email='model.nomember@test.com', password='password123', is_teacher=True, school='Colegio Norte',
+        )
+        self.client.force_authenticate(user=teacher)
+        listing = self.client.get('/api/estadisticas/student-model/diagnoses/')
+        review = self.client.patch(
+            f'/api/estadisticas/student-model/diagnoses/{diagnosis.id}/review/',
+            {'status': 'confirmed', 'review_note': 'Sin membresía.'},
+            format='json',
+        )
+
+        self.assertEqual(listing.status_code, 403)
+        self.assertNotIn('Diagnóstico privado de prueba', str(listing.data))
+        self.assertNotIn('student_id', str(listing.data))
+        self.assertEqual(review.status_code, 404)
+        diagnosis.refresh_from_db()
+        self.assertEqual(diagnosis.status, 'pending')
+
+    def test_other_student_cannot_read_or_review_diagnosis_of_student(self):
+        diagnosis = self.create_private_diagnosis()
+        self.client.force_authenticate(user=self.other_student)
+        listing = self.client.get('/api/estadisticas/student-model/diagnoses/')
+        review = self.client.patch(
+            f'/api/estadisticas/student-model/diagnoses/{diagnosis.id}/review/',
+            {'status': 'confirmed', 'review_note': 'Otro estudiante.'},
+            format='json',
+        )
+
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.data, [])
+        self.assertEqual(review.status_code, 404)
+        diagnosis.refresh_from_db()
+        self.assertEqual(diagnosis.status, 'pending')
 
     def test_student_model_endpoints_require_authentication(self):
         self.client.force_authenticate(user=None)

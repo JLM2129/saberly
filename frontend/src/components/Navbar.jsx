@@ -14,6 +14,7 @@ export default function Navbar() {
     const [user, setUser] = useState(null);
     const [isTeacher, setIsTeacher] = useState(false);
     const [isContentAdmin, setIsContentAdmin] = useState(false);
+    const [profileLoaded, setProfileLoaded] = useState(false);
     const navigate = useNavigate();
 
     const navLinkStyle = ({ isActive }) => ({
@@ -34,30 +35,61 @@ export default function Navbar() {
         setIsAuth(authStatus);
 
         if (!isOffline && authStatus) {
-            loadProfile();
             import('../offline/offlineService').then(module => {
                 module.syncOfflineResults();
             });
         }
     }, [isOffline]);
 
-    const loadProfile = async () => {
-        try {
-            const token = localStorage.getItem('access_token');
-            if (!token) return;
-            const response = await fetch(`${API_URL}/users/profile/`, {
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            if (response.ok) {
-                const data = await response.json();
+    // El perfil se carga con el token, independientemente del modo online/offline.
+    useEffect(() => {
+        const token = localStorage.getItem('access_token');
+        if (!isAuth || !token) {
+            setUser(null);
+            setIsTeacher(false);
+            setIsContentAdmin(false);
+            setProfileLoaded(false);
+            return undefined;
+        }
+
+        let cancelled = false;
+        setProfileLoaded(false);
+        fetch(`${API_URL}/users/profile/`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        })
+            .then(response => {
+                if (response.status === 401) {
+                    // Sesión expirada o token inválido: no mostrar rol ni enlaces privados.
+                    throw Object.assign(new Error('Sesión no válida'), { unauthorized: true });
+                }
+                if (!response.ok) {
+                    throw new Error(`Perfil no disponible (HTTP ${response.status})`);
+                }
+                return response.json();
+            })
+            .then(data => {
+                if (cancelled) return;
                 setUser(data);
                 setIsTeacher(data.is_teacher || false);
                 setIsContentAdmin(data.is_content_admin || false);
-            }
-        } catch (error) {
-            console.error('Error cargando perfil:', error);
-        }
-    };
+                setProfileLoaded(true);
+            })
+            .catch(error => {
+                if (cancelled) return;
+                if (error.unauthorized) {
+                    setIsAuth(false);
+                }
+                setUser(null);
+                setIsTeacher(false);
+                setIsContentAdmin(false);
+                setProfileLoaded(false);
+                console.error('Error cargando perfil:', error);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [isAuth]);
 
     useEffect(() => {
         const handleUserProfileUpdated = (event) => {
@@ -185,7 +217,7 @@ export default function Navbar() {
                                         {user?.full_name || user?.email?.split('@')[0] || 'Usuario'}
                                     </span>
                                     <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                        {isContentAdmin ? '⚙️ Admin Contenido' : isTeacher ? '👨‍🏫 Docente' : '🎓 Estudiante'}
+                                        {profileLoaded && (isContentAdmin ? '⚙️ Admin Contenido' : isTeacher ? '👨‍🏫 Docente' : '🎓 Estudiante')}
                                     </span>
                                 </div>
                             </div>

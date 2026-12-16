@@ -59,8 +59,8 @@ const juegosService = {
         const response = await api.post(`/juegos/salas/${codigo}/iniciar/`);
         return response.data;
     },
-    responderMulti: async (codigo, es_correcta) => {
-        const response = await api.post(`/juegos/salas/${codigo}/responder/`, { es_correcta });
+    responderMulti: async (codigo, payload) => {
+        const response = await api.post(`/juegos/salas/${codigo}/responder/`, payload);
         return response.data;
     }
 };

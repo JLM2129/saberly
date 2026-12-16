@@ -8,7 +8,10 @@ from .views import (
     ObtenerDebilidadesView,
     IniciarEntrenamientoView,
     ResponderEntrenamientoView,
-    PromocionarPreguntaIAView
+    PromocionarPreguntaIAView,
+    PromocionarPreguntaInstitucionalView,
+    PromocionarPreguntaImportadaView,
+    EvaluarPreguntaGeneralView,
 )
 from django.urls import path
 
@@ -23,5 +26,8 @@ urlpatterns = [
     path('entrenamiento/iniciar/', IniciarEntrenamientoView.as_view(), name='iniciar_entrenamiento'),
     path('entrenamiento/responder/', ResponderEntrenamientoView.as_view(), name='responder_entrenamiento'),
     path('preguntas-ia/<int:pk>/promocionar/', PromocionarPreguntaIAView.as_view(), name='promocionar_pregunta_ia'),
+    path('preguntas/<str:source_type>/<int:pk>/evaluar/', EvaluarPreguntaGeneralView.as_view(), name='evaluar_pregunta_general'),
+    path('preguntas-institucionales/<int:pk>/promocionar/', PromocionarPreguntaInstitucionalView.as_view(), name='promocionar_pregunta_institucional'),
+    path('preguntas-importadas/<int:pk>/promocionar/', PromocionarPreguntaImportadaView.as_view(), name='promocionar_pregunta_importada'),
 ]
 

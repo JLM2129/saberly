@@ -7,6 +7,7 @@ from .models import (
     OpcionRespuesta,
     PreguntaIA,
     OpcionRespuestaIA,
+    EvaluacionPreguntaIA,
     ProgresoDebilidad,
     SesionEntrenamiento,
     IntentoEntrenamiento,
@@ -45,14 +46,21 @@ class ContextoAdmin(admin.ModelAdmin):
 
 @admin.register(Pregunta)
 class PreguntaAdmin(admin.ModelAdmin):
-    list_display = ['id', 'enunciado_corto', 'area', 'tipo', 'dificultad', 'competencia', 'active']
-    list_filter = ['area', 'tipo', 'dificultad', 'competencia', 'active']
+    list_display = ['id', 'enunciado_corto', 'scope', 'origin', 'institution', 'institutional_status', 'evaluation_status', 'eligibility_status', 'area', 'tipo', 'dificultad', 'competencia', 'active']
+    list_filter = ['scope', 'origin', 'institution', 'institutional_status', 'eligibility_status', 'area', 'tipo', 'dificultad', 'competencia', 'active']
     search_fields = ['enunciado', 'explicacion']
     inlines = [OpcionRespuestaInline]
+    readonly_fields = [
+        'scope', 'origin', 'institution', 'created_by', 'institutional_status',
+        'evaluation_status', 'eligibility_status', 'active',
+    ]
+
+    def has_add_permission(self, request):
+        return False
     
     fieldsets = (
         ('Información Básica', {
-            'fields': ('area', 'subarea', 'contexto', 'enunciado')
+            'fields': ('scope', 'origin', 'institution', 'created_by', 'institutional_status', 'eligibility_status', 'area', 'subarea', 'contexto', 'enunciado')
         }),
         ('Clasificación', {
             'fields': ('tipo', 'dificultad', 'competencia')
@@ -122,10 +130,31 @@ class OpcionRespuestaAdmin(admin.ModelAdmin):
 
 @admin.register(PreguntaIA)
 class PreguntaIAAdmin(admin.ModelAdmin):
-    list_display = ['id', 'usuario', 'debilidad_objetivo', 'area', 'dificultad', 'estado_validacion', 'promocionada', 'created_at']
-    list_filter = ['dificultad', 'estado_validacion', 'promocionada', 'area']
+    list_display = ['id', 'usuario', 'debilidad_objetivo', 'area', 'dificultad', 'estado_validacion', 'evaluation_status', 'eligibility_status', 'promocionada', 'created_at']
+    list_filter = ['dificultad', 'estado_validacion', 'eligibility_status', 'promocionada', 'area']
     search_fields = ['enunciado', 'debilidad_objetivo', 'usuario__username']
     inlines = [OpcionRespuestaIAInline]
+
+
+@admin.register(EvaluacionPreguntaIA)
+class EvaluacionPreguntaIAAdmin(admin.ModelAdmin):
+    list_display = [
+        'id', 'pregunta_ia', 'pregunta', 'decision', 'resultado_estructural',
+        'resultado_determinista', 'resultado_pedagogico', 'resultado_curricular',
+        'resultado_duplicados', 'evaluator_type', 'evaluada_at',
+    ]
+    list_filter = ['decision', 'evaluator_type', 'evaluada_at']
+    readonly_fields = [field.name for field in EvaluacionPreguntaIA._meta.fields]
+    search_fields = ['pregunta_ia__enunciado', 'pregunta__enunciado', 'content_digest']
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 @admin.register(ProgresoDebilidad)
 class ProgresoDebilidadAdmin(admin.ModelAdmin):

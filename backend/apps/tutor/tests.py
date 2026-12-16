@@ -47,6 +47,7 @@ class AdaptiveTrainingContractTests(TestCase):
 			password='password123',
 			first_name='Admin',
 			is_staff=True,
+			is_content_admin=True,
 		)
 		self.area = Area.objects.create(nombre='Matemáticas')
 		self.subarea = SubArea.objects.create(area=self.area, nombre='Proporcionalidad')
@@ -204,8 +205,12 @@ class AdaptiveTrainingContractTests(TestCase):
 		tutor.model_name = 'test-model'
 		tutor.client.models.generate_content.return_value = Mock(text='{invalid json')
 
-		with self.assertRaises(InvalidAIProviderResponseError):
-			tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+		with self.assertLogs('apps.tutor.ai_service', level='WARNING') as logs:
+			with self.assertRaises(InvalidAIProviderResponseError):
+				tutor.generar_pregunta_entrenamiento('Proporcionalidad', 'facil')
+
+		self.assertTrue(any('Error extrayendo JSON' in line for line in logs.output))
+		self.assertFalse(any('{invalid json' in line for line in logs.output))
 
 	def test_training_generator_rejects_provider_error_payload(self):
 		tutor = TutorAI.__new__(TutorAI)
@@ -583,6 +588,7 @@ class AdaptiveTrainingContractTests(TestCase):
 			area=self.area,
 			subarea=self.subarea,
 			enunciado='Pregunta oficial',
+			eligibility_status='eligible',
 		)
 		OpcionRespuesta.objects.create(pregunta=question, texto='Correcta', es_correcta=True)
 		OpcionRespuesta.objects.create(pregunta=question, texto='Incorrecta', es_correcta=False)
@@ -748,10 +754,12 @@ class AdaptiveTrainingContractTests(TestCase):
 
 		response = self.client.post(f'/api/tutor/preguntas-ia/{question.id}/promocionar/')
 
-		self.assertEqual(response.status_code, 400)
+		self.assertEqual(response.status_code, 409)
+		self.assertEqual(response.data['code'], 'QUESTION_NOT_ELIGIBLE')
 		self.assertEqual(Pregunta.objects.filter(enunciado=question.enunciado).count(), 0)
 		question.refresh_from_db()
 		self.assertFalse(question.promocionada)
+		self.assertEqual(question.estado_validacion, 'pendiente')
 
 	def test_promotion_copies_order_and_marks_question(self):
 		question = PreguntaIA.objects.create(
@@ -768,12 +776,62 @@ class AdaptiveTrainingContractTests(TestCase):
 				es_correcta=index == 2,
 			)
 		self.client.force_authenticate(user=self.admin)
+		evaluation_response = self.client.post(
+			f'/api/tutor/preguntas/ai/{question.id}/evaluar/',
+			{
+				'decision': 'approved',
+				'resultado_determinista': 'approved',
+				'resultado_pedagogico': 'approved',
+				'resultado_curricular': 'approved',
+				'razones': ['Revisada por contenido editorial.'],
+				'incertidumbres': [],
+			},
+			format='json',
+		)
+		self.assertEqual(evaluation_response.status_code, 201, evaluation_response.data)
+		self.assertFalse(Pregunta.objects.filter(scope='general', enunciado=question.enunciado).exists())
 
 		response = self.client.post(f'/api/tutor/preguntas-ia/{question.id}/promocionar/')
 
-		self.assertEqual(response.status_code, 200)
+		self.assertEqual(response.status_code, 201, response.data)
 		official = Pregunta.objects.get(id=response.data['pregunta_oficial_id'])
 		self.assertEqual(list(official.opciones.values_list('orden', flat=True)), [0, 1, 2, 3])
 		question.refresh_from_db()
 		self.assertTrue(question.promocionada)
 		self.assertEqual(question.estado_validacion, 'aprobada')
+		self.assertEqual(question.eligibility_status, 'eligible')
+		self.assertEqual(question.incorporacion.pregunta, official)
+		self.assertEqual(PreguntaIA.objects.get(pk=question.pk).enunciado, official.enunciado)
+
+	def test_personal_generation_rejects_exact_duplicate_without_second_persistence(self):
+		first = self.post_valid_training_question()
+		second = self.post_valid_training_question()
+
+		self.assertEqual(first.status_code, 201)
+		self.assertEqual(second.status_code, 409)
+		self.assertEqual(second.data['code'], 'DUPLICADO_EXACTO')
+		self.assertEqual(PreguntaIA.objects.count(), 1)
+		self.assertEqual(OpcionRespuestaIA.objects.count(), 4)
+
+	def test_possible_personal_duplicate_requires_review(self):
+		original = self.valid_generated_question()
+		self.post_valid_training_question()
+		near_duplicate = {
+			**original,
+			'enunciado': original['enunciado'].replace('proporción', 'proporcion'),
+		}
+		tutor = Mock()
+		tutor.generar_pregunta_entrenamiento.return_value = near_duplicate
+		tutor.validar_pregunta_entrenamiento.side_effect = TutorAI.validar_pregunta_entrenamiento
+		with patch('apps.tutor.views.TutorAI.get_instance', return_value=tutor):
+			response = self.client.post(
+				'/api/tutor/entrenamiento/iniciar/',
+				{'debilidad': self.subarea.nombre},
+				format='json',
+			)
+
+		self.assertEqual(response.status_code, 201)
+		created = PreguntaIA.objects.exclude(content_fingerprint='').order_by('-id').first()
+		self.assertEqual(created.eligibility_status, 'review')
+		self.assertEqual(response.data['duplicate_status'], 'POSIBLE_DUPLICADO')
+		self.assertIn('review_warning', response.data)

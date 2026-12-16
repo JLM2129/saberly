@@ -1,9 +1,12 @@
 import re
 import json
+import logging
 
 from apps.preguntas.models import Pregunta
 
 from .ai_provider import create_client, get_api_key, get_model_name
+
+logger = logging.getLogger(__name__)
 
 
 class AIProviderGenerationError(Exception):
@@ -48,7 +51,8 @@ class TutorAI:
                 content = content.split("```")[1].split("```")[0].strip()
             return json.loads(content)
         except Exception as e:
-            print(f"Error extrayendo JSON de la respuesta: {e}\nContenido: {content}")
+            # El contenido crudo del proveedor no se registra para no exponer datos en logs.
+            logger.warning("Error extrayendo JSON de la respuesta del proveedor: %s", e)
             return {"error": "No se pudo parsear el JSON", "raw": content}
 
     # 1. Diagnóstico de error

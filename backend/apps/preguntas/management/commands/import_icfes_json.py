@@ -5,6 +5,11 @@ from django.core.management.base import BaseCommand
 import shutil
 from django.conf import settings
 from apps.preguntas.models import Area, SubArea, Contexto, Pregunta, OpcionRespuesta
+from apps.preguntas.services.question_lifecycle import (
+    content_fingerprint,
+    find_question_duplicate,
+    validate_basic_question,
+)
 
 
 class Command(BaseCommand):
@@ -36,6 +41,7 @@ class Command(BaseCommand):
         total_contextos = 0
         total_preguntas = 0
         total_opciones = 0
+        total_omitidas = 0
 
         json_files = sorted([p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() == '.json'])
         if not json_files:
@@ -117,6 +123,18 @@ class Command(BaseCommand):
                 for p in bloque.get("preguntas", []):
 
                     if not p.get("enunciado"):
+                        total_omitidas += 1
+                        continue
+
+                    try:
+                        validate_basic_question(p, required_competence=True)
+                    except Exception:
+                        total_omitidas += 1
+                        continue
+
+                    duplicate = find_question_duplicate(p, scope='general')
+                    if duplicate['code'] != 'PREGUNTA_NUEVA':
+                        total_omitidas += 1
                         continue
 
                     # Evitar duplicar la pregunta
@@ -129,7 +147,12 @@ class Command(BaseCommand):
                             'tipo': p.get("tipo", "seleccion_unica"),
                             'dificultad': p.get("dificultad", "media"),
                             'competencia': p.get("competencia", "interpretar"),
-                            'imagen_url': p.get("imagen_url") # 'imagen_url' is already supported here
+                            'imagen_url': p.get("imagen_url"),
+                            'explicacion': p.get('explicacion', ''),
+                            'scope': 'general',
+                            'origin': 'official_import',
+                            'active': False,
+                            'eligibility_status': 'pending',
                         }
                     )
                     
@@ -143,6 +166,8 @@ class Command(BaseCommand):
                                 orden=i
                             )
                             total_opciones += 1
+                        pregunta.content_fingerprint = content_fingerprint(pregunta)
+                        pregunta.save(update_fields=['content_fingerprint'])
 
             self.stdout.write(self.style.SUCCESS(f"OK: {archivo} importado"))
 
@@ -163,5 +188,6 @@ class Command(BaseCommand):
             f"\nRESUMEN FINAL\n"
             f"Contextos creados: {total_contextos}\n"
             f"Preguntas creadas: {total_preguntas}\n"
-            f"Opciones creadas: {total_opciones}"
+            f"Opciones creadas: {total_opciones}\n"
+            f"Preguntas omitidas por calidad o duplicidad: {total_omitidas}"
         ))

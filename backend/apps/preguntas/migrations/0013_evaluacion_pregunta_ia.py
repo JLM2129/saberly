@@ -165,42 +165,42 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(decision__in=['approved', 'rejected', 'review']),
+                check=models.Q(decision__in=['approved', 'rejected', 'review']),
                 name='eval_pregunta_ia_decision_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(resultado_estructural__in=DIMENSION_RESULTS),
+                check=models.Q(resultado_estructural__in=DIMENSION_RESULTS),
                 name='eval_pregunta_ia_estructural_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(resultado_determinista__in=DIMENSION_RESULTS),
+                check=models.Q(resultado_determinista__in=DIMENSION_RESULTS),
                 name='eval_pregunta_ia_determinista_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(resultado_pedagogico__in=DIMENSION_RESULTS),
+                check=models.Q(resultado_pedagogico__in=DIMENSION_RESULTS),
                 name='eval_pregunta_ia_pedagogico_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(resultado_curricular__in=DIMENSION_RESULTS),
+                check=models.Q(resultado_curricular__in=DIMENSION_RESULTS),
                 name='eval_pregunta_ia_curricular_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                condition=models.Q(resultado_duplicados__in=DIMENSION_RESULTS),
+                check=models.Q(resultado_duplicados__in=DIMENSION_RESULTS),
                 name='eval_pregunta_ia_duplicados_valid',
             ),
         ),

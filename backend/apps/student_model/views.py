@@ -5,12 +5,10 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.users.school_access import students_of_teacher, teacher_can_access_student
+
 from .models import ErrorDiagnosis, ErrorDiagnosisReviewEvent, StudentSkillState
 from .services import StudentModelService
-
-
-def _is_global_admin(user):
-    return bool(user.is_staff or user.is_superuser or user.is_content_admin)
 
 
 def _serialize_diagnosis(diagnosis, include_student_id=False):
@@ -55,13 +53,9 @@ def _serialize_diagnosis(diagnosis, include_student_id=False):
 
 
 def _can_review_diagnosis(user, diagnosis):
-    if _is_global_admin(user):
-        return True
     if not user.is_teacher:
         return False
-    teacher_school = (user.school or '').strip()
-    student_school = (diagnosis.observation.skill_state.student.school or '').strip()
-    return bool(teacher_school and student_school and teacher_school.casefold() == student_school.casefold())
+    return teacher_can_access_student(user, diagnosis.observation.skill_state.student)
 
 
 class StudentModelSummaryView(APIView):
@@ -94,14 +88,11 @@ class ErrorDiagnosisListView(APIView):
             'observation__question',
             'observation__ai_question',
         ).prefetch_related('review_events__reviewer')
-        if _is_global_admin(request.user):
-            include_student_id = True
-        elif request.user.is_teacher:
-            school = (request.user.school or '').strip()
-            if not school:
-                return Response([])
+        if request.user.is_teacher:
+            if not request.user.institution_memberships.exists():
+                return Response({'detail': 'Tu cuenta de docente no tiene una institución asignada.'}, status=403)
             diagnoses = diagnoses.filter(
-                observation__skill_state__student__school__iexact=school,
+                observation__skill_state__student__in=students_of_teacher(request.user),
             )
             include_student_id = True
         else:

@@ -4,6 +4,49 @@ from django.utils.translation import gettext_lazy as _
 
 from django.contrib.auth.models import BaseUserManager
 
+
+class Institution(models.Model):
+    name = models.CharField(max_length=255, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class InstitutionMembership(models.Model):
+    ROLE_CHOICES = [
+        ('student', 'Student'),
+        ('teacher', 'Teacher'),
+        ('admin', 'Institution admin'),
+    ]
+
+    institution = models.ForeignKey(
+        Institution,
+        on_delete=models.CASCADE,
+        related_name='memberships',
+    )
+    user = models.ForeignKey(
+        'User',
+        on_delete=models.CASCADE,
+        related_name='institution_memberships',
+    )
+    role = models.CharField(max_length=16, choices=ROLE_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['institution', 'user'],
+                name='unique_institution_user_membership',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.user} - {self.institution} ({self.role})'
+
 GENDER_CHOICES = [
     ('male', 'Masculino'),
     ('female', 'Femenino'),

@@ -1,6 +1,8 @@
 from rest_framework import serializers
+from django.db import transaction
 
 from .models import Area, SubArea, Pregunta, OpcionRespuesta, Contexto, Flashcard, PreguntaIA, OpcionRespuestaIA, ProgresoDebilidad
+from .services.question_lifecycle import content_fingerprint, normalize_question_text
 
 
 class OpcionRespuestaSerializer(serializers.ModelSerializer):
@@ -41,7 +43,12 @@ class PreguntaSerializer(serializers.ModelSerializer):
             'imagen_url',
             'contexto',
             'opciones',
-            'explicacion'
+            'explicacion',
+            'scope',
+            'origin',
+            'institutional_status',
+            'evaluation_status',
+            'eligibility_status',
         ]
 
 
@@ -83,6 +90,16 @@ class OpcionRespuestaCreateSerializer(serializers.ModelSerializer):
         model = OpcionRespuesta
         fields = ['texto', 'es_correcta', 'orden']
 
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or type(data.get('es_correcta')) is not bool:
+            raise serializers.ValidationError({
+                'es_correcta': 'Debe ser un booleano JSON verdadero o falso.'
+            })
+        order = data.get('orden', 0)
+        if type(order) is not int:
+            raise serializers.ValidationError({'orden': 'Debe ser un entero JSON.'})
+        return super().to_internal_value(data)
+
 
 class ContextoCreateSerializer(serializers.ModelSerializer):
     archivo = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -113,18 +130,28 @@ class PreguntaCreateSerializer(serializers.ModelSerializer):
         ]
     
     def validate_opciones(self, value):
-        """Validar que haya al menos 2 opciones y una sea correcta"""
-        if len(value) < 2:
-            raise serializers.ValidationError("Debe haber al menos 2 opciones")
+        if len(value) != 4:
+            raise serializers.ValidationError("Debe haber exactamente cuatro opciones")
         
-        correctas = sum(1 for opcion in value if opcion.get('es_correcta', False))
-        if correctas == 0:
-            raise serializers.ValidationError("Debe haber al menos una opción correcta")
-        if correctas > 1:
-            raise serializers.ValidationError("Solo puede haber una opción correcta")
+        correctas = sum(1 for opcion in value if type(opcion.get('es_correcta')) is bool and opcion['es_correcta'])
+        if correctas != 1:
+            raise serializers.ValidationError("Debe haber exactamente una opción correcta")
+        normalized = [normalize_question_text(option.get('texto')) for option in value]
+        if any(not text for text in normalized):
+            raise serializers.ValidationError("Las opciones no pueden estar vacías")
+        if len(set(normalized)) != len(normalized):
+            raise serializers.ValidationError("Las opciones no pueden estar duplicadas")
         
         return value
     
+    def validate(self, attrs):
+        if attrs.get('competencia', getattr(self.instance, 'competencia', None)) not in {
+            value for value, _ in Pregunta.COMPETENCIA_CHOICES
+        }:
+            raise serializers.ValidationError({'competencia': 'La competencia curricular es obligatoria y debe ser válida.'})
+        return attrs
+
+    @transaction.atomic
     def create(self, validated_data):
         opciones_data = validated_data.pop('opciones')
         contexto_data = validated_data.pop('contexto_data', None)
@@ -144,9 +171,13 @@ class PreguntaCreateSerializer(serializers.ModelSerializer):
         # Crear las opciones
         for opcion_data in opciones_data:
             OpcionRespuesta.objects.create(pregunta=pregunta, **opcion_data)
+
+        pregunta.content_fingerprint = content_fingerprint(pregunta)
+        pregunta.save(update_fields=['content_fingerprint', 'eligibility_status'])
         
         return pregunta
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         opciones_data = validated_data.pop('opciones', None)
         contexto_data = validated_data.pop('contexto_data', None)
@@ -176,7 +207,11 @@ class PreguntaCreateSerializer(serializers.ModelSerializer):
             instance.opciones.all().delete()
             for opcion_data in opciones_data:
                 OpcionRespuesta.objects.create(pregunta=instance, **opcion_data)
-                
+
+        instance.eligibility_status = 'pending'
+        instance.content_fingerprint = content_fingerprint(instance)
+        instance.save(update_fields=['eligibility_status', 'content_fingerprint'])
+
         return instance
 
 
@@ -214,6 +249,8 @@ class PreguntaIASerializer(serializers.ModelSerializer):
             'veces_correcta',
             'estado_validacion',
             'promocionada',
+            'evaluation_status',
+            'eligibility_status',
             'created_at'
         ]
 
@@ -232,7 +269,9 @@ class PreguntaIABlindSerializer(serializers.ModelSerializer):
             'dificultad',
             'pista',
             'ejemplo',
-            'opciones'
+            'opciones',
+            'evaluation_status',
+            'eligibility_status',
         ]
 
 

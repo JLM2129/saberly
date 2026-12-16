@@ -1,12 +1,16 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { isAuthenticated } from '../services/auth';
+import EvaluateQuestionPanel from './EvaluateQuestionPanel';
+import PromoteQuestionPanel from './PromoteQuestionPanel';
 import './ContentAdmin.css';
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8001/api').replace(/\/$/, '');
 
 export default function ContentAdmin() {
     const navigate = useNavigate();
+    const [activeTab, setActiveTab] = useState('import');
+    
     const [file, setFile] = useState(null);
     const [isDragging, setIsDragging] = useState(false);
     const [isUploading, setIsUploading] = useState(false);
@@ -158,41 +162,67 @@ export default function ContentAdmin() {
 
     return (
         <div className="content-admin-container">
-            <div className="content-admin-header">
-                <h1>Importación Masiva</h1>
-                <p>Sube archivos JSON o paquetes ZIP (con preguntas e imágenes) para actualizar el banco de Saberly.</p>
-            </div>
-            
-            {dbStats && (
-                <div style={{ marginBottom: '2rem', padding: '1.5rem', background: 'rgba(255, 255, 255, 0.02)', borderRadius: '12px', border: '1px solid var(--glass-border)' }}>
-                    <h3 style={{ marginTop: 0, marginBottom: '1rem', color: 'var(--text-main)', fontSize: '1.1rem' }}>
-                        📊 Estado Actual de la Base de Datos (Total: {dbStats.total})
-                    </h3>
-                    <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-                        {dbStats.areas.map(area => (
-                            <div key={area.id} style={{ padding: '0.5rem 1rem', background: 'var(--bg-card)', borderRadius: '8px', border: '1px solid var(--glass-border)', fontSize: '0.9rem' }}>
-                                <strong style={{ color: 'var(--primary)' }}>{area.nombre}</strong>: {area.total_preguntas}
-                            </div>
-                        ))}
-                    </div>
-                </div>
-            )}
-            
-            {importSuccess ? (
-                <div className="success-message">
-                    <h2>🎉 ¡Importación Exitosa!</h2>
-                    <p>Se han importado <strong>{importSuccess.importadas}</strong> preguntas nuevas.</p>
-                    {importSuccess.imagenes_extraidas > 0 && (
-                        <p style={{ color: '#4ade80' }}>📷 Se extrajeron y desplegaron <strong>{importSuccess.imagenes_extraidas}</strong> imágenes del paquete ZIP.</p>
-                    )}
-                    <p style={{ color: 'var(--text-muted)' }}>Preguntas ignoradas (errores o duplicadas): {importSuccess.ignoradas}</p>
-                    <button className="btn-confirm" onClick={resetImport} style={{ marginTop: '1.5rem' }}>
-                        Importar otro archivo
+            <div className="admin-tabs-header">
+                <h1>Panel Administrativo de Preguntas</h1>
+                <div className="admin-tabs">
+                    <button
+                        className={`tab-btn ${activeTab === 'import' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('import')}
+                    >
+                        📥 Importar
+                    </button>
+                    <button
+                        className={`tab-btn ${activeTab === 'evaluate' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('evaluate')}
+                    >
+                        ✅ Evaluar
+                    </button>
+                    <button
+                        className={`tab-btn ${activeTab === 'promote' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('promote')}
+                    >
+                        🚀 Promocionar
                     </button>
                 </div>
-            ) : (
-                <>
-                    <div 
+            </div>
+
+            {activeTab === 'import' && (
+                <div className="tab-content">
+                    <div className="content-admin-header">
+                        <h2>Importación Masiva de Preguntas</h2>
+                        <p>Sube archivos JSON o paquetes ZIP (con preguntas e imágenes) para actualizar el banco de Saberly.</p>
+                    </div>
+                    
+                    {dbStats && (
+                        <div style={{ marginBottom: '2rem', padding: '1.5rem', background: 'rgba(255, 255, 255, 0.02)', borderRadius: '12px', border: '1px solid var(--glass-border)' }}>
+                            <h3 style={{ marginTop: 0, marginBottom: '1rem', color: 'var(--text-main)', fontSize: '1.1rem' }}>
+                                📊 Estado Actual de la Base de Datos (Total: {dbStats.total})
+                            </h3>
+                            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+                                {dbStats.areas.map(area => (
+                                    <div key={area.id} style={{ padding: '0.5rem 1rem', background: 'var(--bg-card)', borderRadius: '8px', border: '1px solid var(--glass-border)', fontSize: '0.9rem' }}>
+                                        <strong style={{ color: 'var(--primary)' }}>{area.nombre}</strong>: {area.total_preguntas}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                    
+                    {importSuccess ? (
+                        <div className="success-message">
+                            <h2>🎉 ¡Importación Exitosa!</h2>
+                            <p>Se han importado <strong>{importSuccess.importadas}</strong> preguntas nuevas.</p>
+                            {importSuccess.imagenes_extraidas > 0 && (
+                                <p style={{ color: '#4ade80' }}>📷 Se extrajeron y desplegaron <strong>{importSuccess.imagenes_extraidas}</strong> imágenes del paquete ZIP.</p>
+                            )}
+                            <p style={{ color: 'var(--text-muted)' }}>Preguntas ignoradas (errores o duplicadas): {importSuccess.ignoradas}</p>
+                            <button className="btn-confirm" onClick={resetImport} style={{ marginTop: '1.5rem' }}>
+                                Importar otro archivo
+                            </button>
+                        </div>
+                    ) : (
+                        <>
+                            <div 
                         className={`upload-zone ${isDragging ? 'drag-active' : ''} ${(isUploading || previewData) ? 'has-file' : ''}`}
                         onDragEnter={handleDragEnter}
                         onDragLeave={handleDragLeave}
@@ -319,7 +349,21 @@ export default function ContentAdmin() {
                             </div>
                         </div>
                     )}
-                </>
+                    </>
+                )}
+                </div>
+            )}
+
+            {activeTab === 'evaluate' && (
+                <div className="tab-content">
+                    <EvaluateQuestionPanel />
+                </div>
+            )}
+
+            {activeTab === 'promote' && (
+                <div className="tab-content">
+                    <PromoteQuestionPanel />
+                </div>
             )}
         </div>
     );

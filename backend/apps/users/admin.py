@@ -1,6 +1,19 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import User
+from .models import Institution, InstitutionMembership, User
+
+
+@admin.register(Institution)
+class InstitutionAdmin(admin.ModelAdmin):
+    search_fields = ['name']
+    ordering = ['name']
+
+
+@admin.register(InstitutionMembership)
+class InstitutionMembershipAdmin(admin.ModelAdmin):
+    list_display = ['user', 'institution', 'role', 'created_at']
+    list_filter = ['role', 'institution']
+    search_fields = ['user__email', 'institution__name']
 
 @admin.register(User)
 class CustomUserAdmin(UserAdmin):

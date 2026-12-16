@@ -6,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 from apps.preguntas.models import Area, Pregunta, OpcionRespuesta, Contexto
+from apps.users.models import Institution, InstitutionMembership
 
 User = get_user_model()
 
@@ -13,6 +14,7 @@ class ImageAndTeacherApiTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.area = Area.objects.create(nombre="Matemáticas", descripcion="Área de prueba")
+        self.institution = Institution.objects.create(name='Colegio de imágenes')
         
         self.teacher_user = User.objects.create_user(
             email="teacher@test.com",
@@ -27,6 +29,11 @@ class ImageAndTeacherApiTests(TestCase):
             first_name="Admin",
             is_content_admin=True,
             is_staff=True
+        )
+        InstitutionMembership.objects.create(
+            institution=self.institution,
+            user=self.teacher_user,
+            role='teacher',
         )
 
     def test_upload_image_api_success(self):
@@ -54,7 +61,9 @@ class ImageAndTeacherApiTests(TestCase):
             "imagen_url": "imagenes/tabla5.png",
             "opciones": [
                 {"texto": "20", "es_correcta": False, "orden": 0},
-                {"texto": "25", "es_correcta": True, "orden": 1}
+                {"texto": "25", "es_correcta": True, "orden": 1},
+                {"texto": "30", "es_correcta": False, "orden": 2},
+                {"texto": "35", "es_correcta": False, "orden": 3}
             ],
             "contexto_data": {
                 "tipo": "imagen",
@@ -82,7 +91,8 @@ class ImageAndTeacherApiTests(TestCase):
         payload["opciones"] = [
             {"texto": "20", "es_correcta": False, "orden": 0},
             {"texto": "25", "es_correcta": True, "orden": 1},
-            {"texto": "30", "es_correcta": False, "orden": 2}
+            {"texto": "30", "es_correcta": False, "orden": 2},
+            {"texto": "35", "es_correcta": False, "orden": 3}
         ]
         
         update_res = self.client.put(f'/api/preguntas/teacher/{pregunta_id}/', payload, format='json')
@@ -91,7 +101,7 @@ class ImageAndTeacherApiTests(TestCase):
         pregunta.refresh_from_db()
         self.assertEqual(pregunta.enunciado, "¿Cuánto es 5 x 5 actualizado?")
         self.assertEqual(pregunta.imagen_url, "imagenes/tabla5_nueva.png")
-        self.assertEqual(pregunta.opciones.count(), 3)
+        self.assertEqual(pregunta.opciones.count(), 4)
 
     def test_import_confirm_with_zip_and_images(self):
         self.client.force_authenticate(user=self.admin_user)
@@ -113,7 +123,9 @@ class ImageAndTeacherApiTests(TestCase):
                             "imagen_url": "imagenes/pregunta_img.png",
                             "opciones": [
                                 {"texto": "Opción A", "es_correcta": True},
-                                {"texto": "Opción B", "es_correcta": False}
+                                {"texto": "Opción B", "es_correcta": False},
+                                {"texto": "Opción C", "es_correcta": False},
+                                {"texto": "Opción D", "es_correcta": False}
                             ]
                         }
                     ]
@@ -142,3 +154,6 @@ class ImageAndTeacherApiTests(TestCase):
         self.assertEqual(pregunta.imagen_url, "imagenes/pregunta_img.png")
         self.assertEqual(pregunta.contexto.archivo, "imagenes/grafica_zip.png")
         self.assertEqual(pregunta.contexto.tipo, "grafica")
+        self.assertEqual(pregunta.origin, 'official_import')
+        self.assertFalse(pregunta.active)
+        self.assertEqual(pregunta.eligibility_status, 'pending')

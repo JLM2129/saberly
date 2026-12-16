@@ -3,6 +3,7 @@ import os
 from django.core.management.base import BaseCommand
 from django.conf import settings
 from apps.preguntas.models import Area, SubArea, Pregunta, OpcionRespuesta
+from apps.preguntas.services.question_lifecycle import content_fingerprint
 
 class Command(BaseCommand):
     help = 'Loads real ICFES questions from a JSON fixture'
@@ -45,7 +46,10 @@ class Command(BaseCommand):
                     tipo=item['tipo'],
                     dificultad=item['dificultad'],
                     explicacion=item['explicacion'],
-                    imagen_url=item.get('imagen_url')
+                    imagen_url=item.get('imagen_url'),
+                    origin='official_import',
+                    active=False,
+                    eligibility_status='pending',
                 )
 
                 # Create Options
@@ -55,6 +59,8 @@ class Command(BaseCommand):
                         texto=opt['texto'],
                         es_correcta=opt['es_correcta']
                     )
+                p.content_fingerprint = content_fingerprint(p)
+                p.save(update_fields=['content_fingerprint'])
                 count += 1
         
         self.stdout.write(self.style.SUCCESS(f'Successfully loaded {count} questions!'))

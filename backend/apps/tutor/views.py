@@ -1,7 +1,7 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated, IsAdminUser
+from rest_framework.permissions import IsAuthenticated
 from apps.preguntas.models import (
     Pregunta,
     OpcionRespuesta,
@@ -20,9 +20,23 @@ from apps.preguntas.serializers import (
     ProgresoDebilidadSerializer,
     FlashcardSerializer,
 )
+from apps.preguntas.services.question_lifecycle import (
+    content_fingerprint,
+    create_review_evaluation,
+    eligibility_failure,
+    evaluation_content_digest,
+    find_question_duplicate,
+    latest_current_approved_evaluation,
+    accessible_official_questions,
+    validate_basic_question,
+)
+from apps.preguntas.models import EvaluacionPreguntaIA, IncorporacionPreguntaIA, RegistroAuditoriaPregunta
+from apps.users.models import InstitutionMembership
+from apps.estadisticas.permissions import IsSaberlyAdmin
 from apps.simulacros.models import DetalleSimulacro
 from django.db.models import Count
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.core.exceptions import ValidationError
 from django.utils import timezone
 from .ai_service import (
     AIProviderGenerationError,
@@ -53,7 +67,7 @@ class ExplicarPreguntaView(APIView):
         question_text = question_text_manual
         if not question_text and question_id:
             try:
-                pregunta = Pregunta.objects.get(id=question_id)
+                pregunta = accessible_official_questions(request.user).get(id=question_id)
                 question_text = pregunta.enunciado
                 # Also try to get correct answer if not provided
                 if not correct_answer:
@@ -106,7 +120,7 @@ class GenerateFlashcardsView(APIView):
             return Response({"error": "Falta el ID de la pregunta"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            pregunta = Pregunta.objects.get(id=question_id)
+                pregunta = accessible_official_questions(request.user).get(id=question_id)
         except Pregunta.DoesNotExist:
             return Response({"error": "Pregunta no encontrada"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -414,6 +428,19 @@ class IniciarEntrenamientoView(APIView):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
+        duplicate = find_question_duplicate(
+            datos_pregunta,
+            scope='personal',
+            owner_id=usuario.pk,
+        )
+        if duplicate['code'] == 'DUPLICADO_EXACTO':
+            return Response(
+                {'error': 'Ya existe una pregunta equivalente en tu banco personal.', 'code': 'DUPLICADO_EXACTO'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        duplicate_review_required = duplicate['code'] == 'POSIBLE_DUPLICADO'
+        generated_fingerprint = content_fingerprint(datos_pregunta)
+
         session_not_available = False
         try:
             with transaction.atomic():
@@ -446,6 +473,8 @@ class IniciarEntrenamientoView(APIView):
                         pista=datos_pregunta['pista'],
                         ejemplo=datos_pregunta['ejemplo'],
                         explicacion=datos_pregunta['explicacion'],
+                        eligibility_status='review' if duplicate_review_required else 'pending',
+                        content_fingerprint=generated_fingerprint,
                     )
 
                     for opt in datos_pregunta['opciones']:
@@ -455,16 +484,39 @@ class IniciarEntrenamientoView(APIView):
                             es_correcta=opt['es_correcta'],
                         )
 
+                    pregunta_ia.content_fingerprint = content_fingerprint(pregunta_ia)
+                    pregunta_ia.save(update_fields=['content_fingerprint', 'eligibility_status'])
+
                     sesion.preguntas_generadas += 1
                     sesion.nivel_actual = dificultad
                     sesion.save(update_fields=['preguntas_generadas', 'nivel_actual'])
 
                     serializer = PreguntaIABlindSerializer(pregunta_ia)
                     response_data = dict(serializer.data)
+                    if duplicate_review_required:
+                        response_data['duplicate_status'] = 'POSIBLE_DUPLICADO'
+                        response_data['review_warning'] = 'Posible pregunta repetida; requiere revisión antes de optar al banco general.'
                     response_data.update({
                         'sesion_id': sesion.id,
                         'intentos_maximos': 3,
                     })
+        except IntegrityError:
+            if PreguntaIA.objects.filter(
+                usuario=usuario,
+                content_fingerprint=generated_fingerprint,
+            ).exists():
+                return Response(
+                    {'error': 'Ya existe una pregunta equivalente en tu banco personal.', 'code': 'DUPLICADO_EXACTO'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            logger.exception("Error de integridad persistiendo pregunta de entrenamiento")
+            return Response(
+                {
+                    "error": "No se pudo guardar el ejercicio. Inténtalo de nuevo.",
+                    "code": "generation_persistence_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
         except Exception:
             logger.exception("Error persistiendo pregunta de entrenamiento")
             return Response(
@@ -587,47 +639,239 @@ class ResponderEntrenamientoView(APIView):
 
 
 class PromocionarPreguntaIAView(APIView):
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsAuthenticated, IsSaberlyAdmin]
 
     def post(self, request, pk):
-        try:
-            pregunta_ia = PreguntaIA.objects.get(id=pk)
-        except PreguntaIA.DoesNotExist:
-            return Response({"error": "Pregunta IA no encontrada"}, status=status.HTTP_404_NOT_FOUND)
-            
-        if pregunta_ia.promocionada:
-            return Response({"error": "Esta pregunta ya ha sido promocionada"}, status=status.HTTP_400_BAD_REQUEST)
+        return _promote_source(PreguntaIA, pk, source_type='ai', actor=request.user)
 
-        opciones_ia = list(pregunta_ia.opciones.all())
-        if len(opciones_ia) != 4 or sum(opcion.es_correcta for opcion in opciones_ia) != 1:
-            return Response({"error": "La pregunta debe tener cuatro opciones y una sola respuesta correcta"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if Pregunta.objects.filter(area=pregunta_ia.area, enunciado=pregunta_ia.enunciado).exists():
-            return Response({"error": "Ya existe una pregunta oficial con el mismo enunciado"}, status=status.HTTP_409_CONFLICT)
-            
-        with transaction.atomic():
-            pregunta_oficial = Pregunta.objects.create(
-                area=pregunta_ia.area,
-                enunciado=pregunta_ia.enunciado,
-                tipo='seleccion_unica',
-                dificultad=pregunta_ia.dificultad,
-                explicacion=pregunta_ia.explicacion,
-                active=True
+def _promote_source(source_model, pk, source_type, actor):
+    if source_model is PreguntaIA:
+        source_queryset = PreguntaIA.objects.select_for_update().prefetch_related('opciones')
+        source_label = 'Pregunta IA'
+    else:
+        source_queryset = Pregunta.objects.select_for_update().prefetch_related('opciones')
+        source_label = 'Pregunta institucional'
+
+    with transaction.atomic():
+        source = source_queryset.filter(pk=pk).first()
+        if source is None:
+            return Response({'error': f'{source_label} no encontrada'}, status=status.HTTP_404_NOT_FOUND)
+        if source_model is Pregunta and source_type == 'institutional' and source.scope != 'institutional':
+            return Response({'error': 'Solo se pueden promover preguntas institucionales'}, status=status.HTTP_400_BAD_REQUEST)
+        if source_model is Pregunta and source_type == 'imported' and not (
+            source.scope == 'general'
+            and not source.active
+            and source.eligibility_status == 'eligible'
+        ):
+            return Response({'error': 'La pregunta no es una candidata de importación pendiente.'}, status=status.HTTP_400_BAD_REQUEST)
+        if source_model is PreguntaIA and source.promocionada:
+            return Response({'error': 'Esta pregunta ya ha sido promocionada'}, status=status.HTTP_400_BAD_REQUEST)
+        if source_model is Pregunta and IncorporacionPreguntaIA.objects.filter(pregunta_origen=source).exists():
+            return Response({'error': 'Esta pregunta ya fue incorporada al banco general.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        failure = eligibility_failure(source)
+        if failure:
+            return Response(
+                {'error': 'La pregunta no cumple el contrato vigente de elegibilidad.', 'code': failure},
+                status=status.HTTP_409_CONFLICT,
+            )
+        latest_evaluation = latest_current_approved_evaluation(source)
+        if latest_evaluation is None:
+            return Response(
+                {'error': 'Se requiere una evaluación aprobada para el contenido actual.', 'code': 'CURRENT_APPROVED_EVALUATION_REQUIRED'},
+                status=status.HTTP_409_CONFLICT,
             )
 
-            for orden, opt in enumerate(opciones_ia):
-                OpcionRespuesta.objects.create(
-                    pregunta=pregunta_oficial,
-                    texto=opt.texto,
-                    es_correcta=opt.es_correcta,
-                    orden=orden
-                )
+        options = list(source.opciones.all())
+        if source_model is PreguntaIA:
+            source_options = [
+                {'texto': option.texto, 'es_correcta': option.es_correcta}
+                for option in options
+            ]
+        else:
+            source_options = [
+                {'texto': option.texto, 'es_correcta': option.es_correcta}
+                for option in options
+            ]
+        try:
+            validate_basic_question({
+                'enunciado': source.enunciado,
+                'dificultad': source.dificultad,
+                'explicacion': source.explicacion,
+                'competencia': getattr(source, 'competencia', None),
+                'opciones': source_options,
+            }, required_competence=source_model is Pregunta)
+        except Exception as exc:
+            return Response(
+                {'error': 'La pregunta ya no supera la validación estructural.', 'detail': str(exc)},
+                status=status.HTTP_409_CONFLICT,
+            )
 
-            pregunta_ia.promocionada = True
-            pregunta_ia.estado_validacion = 'aprobada'
-            pregunta_ia.save(update_fields=['promocionada', 'estado_validacion'])
-        
-        return Response({
-            "message": "Pregunta IA promocionada con éxito al banco oficial",
-            "pregunta_oficial_id": pregunta_oficial.id
+        target_data = {
+            'area': source.area,
+            'enunciado': source.enunciado,
+            'tipo': getattr(source, 'tipo', 'seleccion_unica'),
+            'dificultad': source.dificultad,
+            'explicacion': source.explicacion,
+            'active': True,
+            'scope': 'general',
+            'origin': 'ai' if source_model is PreguntaIA else (source.origin or 'other'),
+            'created_by': getattr(source, 'created_by', None),
+            'eligibility_status': 'eligible',
+        }
+        if hasattr(source, 'subarea_id'):
+            target_data['subarea_id'] = source.subarea_id
+            target_data['competencia'] = source.competencia
+            target_data['imagen_url'] = source.imagen_url
+        fingerprint = content_fingerprint({
+            'area_id': source.area_id,
+            'enunciado': source.enunciado,
+            'opciones': source_options,
         })
+        duplicate_query = Pregunta.objects.filter(
+            scope='general',
+            content_fingerprint=fingerprint,
+        )
+        if source_model is Pregunta and source.scope == 'general':
+            duplicate_query = duplicate_query.exclude(pk=source.pk)
+        if duplicate_query.exists():
+            return Response({'error': 'La pregunta ya existe en el banco general.', 'code': 'DUPLICADO_EXACTO'}, status=status.HTTP_409_CONFLICT)
+
+        try:
+            with transaction.atomic():
+                if source_type == 'imported':
+                    official = source
+                    official.active = True
+                    official.eligibility_status = 'eligible'
+                    official.save(update_fields=['active', 'eligibility_status'])
+                    IncorporacionPreguntaIA.objects.create(
+                        pregunta_origen=source,
+                        pregunta=official,
+                    )
+                else:
+                    official = Pregunta.objects.create(
+                        **target_data,
+                        content_fingerprint=fingerprint,
+                    )
+                    for order, option in enumerate(options):
+                        OpcionRespuesta.objects.create(
+                            pregunta=official,
+                            texto=option.texto,
+                            es_correcta=option.es_correcta,
+                            orden=order,
+                        )
+                    official.content_fingerprint = content_fingerprint(official)
+                    official.eligibility_status = 'eligible'
+                    official.save(update_fields=['content_fingerprint', 'eligibility_status'])
+                if source_model is PreguntaIA:
+                    IncorporacionPreguntaIA.objects.create(
+                        pregunta_ia=source,
+                        pregunta=official,
+                    )
+                    source.promocionada = True
+                    source.estado_validacion = 'aprobada'
+                    source.save(update_fields=['promocionada', 'estado_validacion'])
+                elif source_type == 'institutional':
+                    IncorporacionPreguntaIA.objects.create(
+                        pregunta_origen=source,
+                        pregunta=official,
+                    )
+                RegistroAuditoriaPregunta.objects.create(
+                    actor=actor,
+                    accion=RegistroAuditoriaPregunta.ACCION_PROMOCION,
+                    pregunta=official,
+                    detalle={'origen': source_type, 'origen_id': source.pk},
+                )
+        except IntegrityError:
+            return Response({'error': 'La pregunta ya fue incorporada o duplicada concurrentemente.', 'code': 'PROMOTION_CONFLICT'}, status=status.HTTP_409_CONFLICT)
+
+    return Response({
+        'message': 'Pregunta incorporada al banco general.',
+        'pregunta_oficial_id': official.pk,
+        'evaluation_digest': latest_evaluation.content_digest,
+    }, status=status.HTTP_201_CREATED)
+
+
+class PromocionarPreguntaInstitucionalView(APIView):
+    permission_classes = [IsAuthenticated, IsSaberlyAdmin]
+
+    def post(self, request, pk):
+        return _promote_source(Pregunta, pk, source_type='institutional', actor=request.user)
+
+
+class PromocionarPreguntaImportadaView(APIView):
+    permission_classes = [IsAuthenticated, IsSaberlyAdmin]
+
+    def post(self, request, pk):
+        return _promote_source(Pregunta, pk, source_type='imported', actor=request.user)
+
+
+class EvaluarPreguntaGeneralView(APIView):
+    permission_classes = [IsAuthenticated, IsSaberlyAdmin]
+
+    @transaction.atomic
+    def post(self, request, source_type, pk):
+        if source_type == 'ai':
+            source = PreguntaIA.objects.select_for_update().filter(pk=pk).prefetch_related('opciones').first()
+        elif source_type == 'institutional':
+            source = Pregunta.objects.select_for_update().filter(pk=pk, scope='institutional').prefetch_related('opciones').first()
+        elif source_type == 'imported':
+            source = Pregunta.objects.select_for_update().filter(
+                pk=pk,
+                scope='general',
+                active=False,
+            ).prefetch_related('opciones').first()
+        else:
+            return Response({'error': 'Tipo de origen no válido.'}, status=status.HTTP_400_BAD_REQUEST)
+        if source is None:
+            return Response({'error': 'Pregunta no encontrada.'}, status=status.HTTP_404_NOT_FOUND)
+
+        payload = request.data
+        try:
+            validate_basic_question(
+                source,
+                required_competence=source_type in {'institutional', 'imported'},
+            )
+            duplicate = find_question_duplicate(
+                source,
+                scope='general',
+                exclude=('official', source.pk) if source_type in {'institutional', 'imported'} else None,
+            )
+            structural = 'approved'
+            deterministic = payload.get('resultado_determinista', 'review')
+            pedagogical = payload.get('resultado_pedagogico', 'review')
+            curricular = payload.get('resultado_curricular', 'review')
+            duplicates = {
+                'DUPLICADO_EXACTO': 'rejected',
+                'POSIBLE_DUPLICADO': 'review',
+                'PREGUNTA_NUEVA': 'approved',
+            }[duplicate['code']]
+            dimensions = {
+                'estructural': structural,
+                'determinista': deterministic,
+                'pedagogico': pedagogical,
+                'curricular': curricular,
+                'duplicados': duplicates,
+            }
+            decision = payload.get('decision', 'review')
+            uncertainties = payload.get('incertidumbres', [])
+            reasons = payload.get('razones', [])
+            evaluation = create_review_evaluation(
+                source,
+                reviewer=request.user,
+                decision=decision,
+                dimensions=dimensions,
+                reasons=reasons,
+                uncertainties=uncertainties,
+            )
+        except ValidationError as exc:
+            return Response({'error': 'Evaluación inválida.', 'detail': exc.message_dict if hasattr(exc, 'message_dict') else exc.messages}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            'evaluation_id': evaluation.pk,
+            'decision': evaluation.decision,
+            'eligibility_status': source.eligibility_status,
+            'content_digest': evaluation.content_digest,
+            'duplicate_result': duplicate['code'],
+        }, status=status.HTTP_201_CREATED)

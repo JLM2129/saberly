@@ -4,9 +4,9 @@ from rest_framework import views, status, permissions, generics
 from rest_framework.response import Response
 from django.db.models import Q
 from .models import PartidaDesafio, Sala, Participante
-from .serializers import PartidaDesafioSerializer, SalaSerializer
-from apps.preguntas.models import Pregunta
-from apps.preguntas.serializers import PreguntaSerializer
+from .serializers import PartidaDesafioSerializer, SalaSerializer, RankingPartidaSerializer
+from apps.preguntas.models import Pregunta, OpcionRespuesta
+from apps.preguntas.serializers import PreguntaSerializer, PreguntaBlindSerializer
 
 from django.db.models.functions import Length
 
@@ -19,10 +19,11 @@ class QuickQuestionsView(views.APIView):
         # 2. O tengan un contexto de tipo texto que sea corto (< 600 chars)
         
         # Primero obtenemos las IDs que cumplen el criterio para evitar problemas de anotación compleja
-        preguntas_sin_contexto = Pregunta.objects.filter(active=True, contexto__isnull=True)
+        preguntas_sin_contexto = Pregunta.objects.filter(active=True, scope='general', contexto__isnull=True)
         
         preguntas_con_contexto_corto = Pregunta.objects.filter(
             active=True,
+            scope='general',
             contexto__tipo='texto'
         ).annotate(
             text_len=Length('contexto__contenido')
@@ -34,7 +35,7 @@ class QuickQuestionsView(views.APIView):
         
         # Si no hay suficientes, simplemente tomamos cualquiera activa
         if len(ids_validas) < 5:
-            preguntas_qs = Pregunta.objects.filter(active=True).order_by('?')[:40]
+            preguntas_qs = Pregunta.objects.filter(active=True, scope='general').order_by('?')[:40]
         else:
             preguntas_qs = Pregunta.objects.filter(id__in=ids_validas).order_by('?')[:40]
 
@@ -47,9 +48,9 @@ class MillionaireQuestionsView(views.APIView):
 
     def get(self, request):
         # 15 niveles: 5 fáciles, 5 medias, 5 difíciles
-        faciles = Pregunta.objects.filter(active=True, dificultad='facil').order_by('?')[:5]
-        medias = Pregunta.objects.filter(active=True, dificultad='media').order_by('?')[:5]
-        dificiles = Pregunta.objects.filter(active=True, dificultad='dificil').order_by('?')[:5]
+        faciles = Pregunta.objects.filter(active=True, scope='general', dificultad='facil').order_by('?')[:5]
+        medias = Pregunta.objects.filter(active=True, scope='general', dificultad='media').order_by('?')[:5]
+        dificiles = Pregunta.objects.filter(active=True, scope='general', dificultad='dificil').order_by('?')[:5]
         
         # Combinamos en orden de dificultad
         final_qs = list(faciles) + list(medias) + list(dificiles)
@@ -57,7 +58,7 @@ class MillionaireQuestionsView(views.APIView):
         # Si por alguna razón no hay suficientes en una categoría, rellenamos con cualquiera
         if len(final_qs) < 15:
             faltantes = 15 - len(final_qs)
-            extra = Pregunta.objects.exclude(id__in=[p.id for p in final_qs]).order_by('?')[:faltantes]
+            extra = Pregunta.objects.filter(active=True, scope='general').exclude(id__in=[p.id for p in final_qs]).order_by('?')[:faltantes]
             final_qs.extend(list(extra))
             
         serializer = PreguntaSerializer(final_qs, many=True, context={'request': request})
@@ -68,7 +69,7 @@ class StreakQuestionsView(views.APIView):
 
     def get(self, request):
         # Modo racha: Mandamos un pool grande de preguntas (50 por ej)
-        preguntas = Pregunta.objects.filter(active=True).order_by('?')[:50]
+        preguntas = Pregunta.objects.filter(active=True, scope='general').order_by('?')[:50]
         serializer = PreguntaSerializer(preguntas, many=True, context={'request': request})
         return Response(serializer.data)
 
@@ -80,7 +81,8 @@ class GuardarPartidaView(generics.CreateAPIView):
         serializer.save(usuario=self.request.user)
 
 class HighScoresView(generics.ListAPIView):
-    serializer_class = PartidaDesafioSerializer
+    # Sin identificador de usuario: el ranking no expone datos individuales de otros jugadores.
+    serializer_class = RankingPartidaSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
@@ -107,7 +109,7 @@ class CrearSalaView(views.APIView):
         codigo = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
         
         # Seleccionar preguntas según config
-        preguntas_qs = Pregunta.objects.filter(active=True)
+        preguntas_qs = Pregunta.objects.filter(active=True, scope='general')
         if data.get('areas'):
             preguntas_qs = preguntas_qs.filter(area__nombre__in=data.get('areas'))
         if data.get('dificultad'):
@@ -130,7 +132,7 @@ class CrearSalaView(views.APIView):
         # El creador entra automáticamente
         Participante.objects.create(sala=sala, usuario=request.user, listo=True)
         
-        return Response(SalaSerializer(sala).data)
+        return Response(SalaSerializer(sala, context={'request': request}).data)
 
 class UnirseSalaView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -145,7 +147,7 @@ class UnirseSalaView(views.APIView):
                 return Response({"error": "Sala llena"}, status=400)
             
             Participante.objects.get_or_create(sala=sala, usuario=request.user)
-            return Response(SalaSerializer(sala).data)
+            return Response(SalaSerializer(sala, context={'request': request}).data)
         except Sala.DoesNotExist:
             return Response({"error": "Sala no encontrada"}, status=404)
 
@@ -157,6 +159,8 @@ class SalaStatusView(views.APIView):
         try:
             # Seleccionar con bloqueo para evitar que varios hilos avancen la pregunta a la vez
             sala = Sala.objects.select_for_update().get(codigo=codigo.upper())
+            if not sala.participantes.filter(usuario=request.user).exists():
+                return Response({"error": "No eres participante de esta sala"}, status=403)
             
             # Auto-skip logic: Si el juego está PLAYING y ya nadie puede responder la 
             # pregunta actual (están penalizados o ya respondieron), avanzamos.
@@ -188,11 +192,12 @@ class SalaStatusView(views.APIView):
                     else:
                         break # Hay jugadores que pueden participar
 
-            data = SalaSerializer(sala).data
+            data = SalaSerializer(sala, context={'request': request}).data
             if sala.estado == 'PLAYING':
                 pregunta_id = sala.preguntas_ids[sala.pregunta_actual_idx]
                 pregunta = Pregunta.objects.get(id=pregunta_id)
-                data['pregunta_actual'] = PreguntaSerializer(pregunta, context={'request': request}).data
+                # Sin es_correcta: la corrección se calcula en el backend al responder.
+                data['pregunta_actual'] = PreguntaBlindSerializer(pregunta, context={'request': request}).data
             return Response(data)
         except Sala.DoesNotExist:
             return Response({"error": "Sala no encontrada"}, status=404)
@@ -201,7 +206,10 @@ class IniciarJuegoView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, codigo):
-        sala = Sala.objects.get(codigo=codigo.upper())
+        try:
+            sala = Sala.objects.get(codigo=codigo.upper())
+        except Sala.DoesNotExist:
+            return Response({"error": "Sala no encontrada"}, status=404)
         if sala.creador != request.user:
             return Response({"error": "Solo el creador puede iniciar"}, status=403)
         
@@ -217,20 +225,49 @@ class ResponderMultijugadorView(views.APIView):
         # Lógica de Buzzer / Respuesta rápida
         # El primero que responda CORRECTAMENTE gana 100 pts y se pasa a la siguiente
         # Si alguien responde INCORRECTAMENTE, se le bloquea una pregunta y los demás siguen jugando esa misma
-        sala = Sala.objects.select_for_update().get(codigo=codigo.upper())
-        participante = Participante.objects.get(sala=sala, usuario=request.user)
-        
-        if participante.respondio_actual:
-            return Response({"error": "Ya respondiste"}, status=400)
-        
-        current_idx = sala.pregunta_actual_idx
-        if participante.bloqueado_hasta_pregunta >= current_idx:
-             return Response({"error": "Estás penalizado"}, status=400)
+        try:
+            sala = Sala.objects.select_for_update().get(codigo=codigo.upper())
+        except Sala.DoesNotExist:
+            return Response({"error": "Sala no encontrada"}, status=404)
 
-        es_correcta = request.data.get('es_correcta', False)
-        
-        if es_correcta:
-            participante.puntaje += 100
+        participante = sala.participantes.filter(usuario=request.user).first()
+        if participante is None:
+            return Response({"error": "No eres participante de esta sala"}, status=403)
+
+        if sala.estado != 'PLAYING':
+            return Response({"error": "La partida no está en curso"}, status=400)
+
+        # Saltar es un control de la partida, no una respuesta: solo el creador puede usarlo,
+        # aunque ya haya respondido o esté penalizado. No suma puntos.
+        saltar = request.data.get('saltar') is True
+        if saltar:
+            if sala.creador_id != request.user.id:
+                return Response({"error": "Solo el creador puede saltar la pregunta"}, status=403)
+        elif participante.respondio_actual:
+            return Response({"error": "Ya respondiste"}, status=400)
+
+        current_idx = sala.pregunta_actual_idx
+        if saltar:
+            es_correcta = False
+            puntos = 0
+        else:
+            # La penalización solo bloquea respuestas normales.
+            if participante.bloqueado_hasta_pregunta >= current_idx:
+                return Response({"error": "Estás penalizado"}, status=400)
+            # La corrección se decide en el servidor a partir de la opción elegida
+            # de la pregunta activa; el cliente nunca envía si acertó.
+            opcion_id = request.data.get('opcion_id')
+            if isinstance(opcion_id, bool) or not isinstance(opcion_id, int):
+                return Response({"error": "opcion_id inválido"}, status=400)
+            pregunta_id = sala.preguntas_ids[current_idx]
+            opcion = OpcionRespuesta.objects.filter(pregunta_id=pregunta_id, id=opcion_id).first()
+            if opcion is None:
+                return Response({"error": "La opción no pertenece a la pregunta actual"}, status=400)
+            es_correcta = opcion.es_correcta
+            puntos = 100
+
+        if es_correcta or saltar:
+            participante.puntaje += puntos
             participante.save()
             # Mover a la siguiente pregunta para TODOS
             if sala.pregunta_actual_idx < sala.num_preguntas - 1:
@@ -250,6 +287,8 @@ class ResponderMultijugadorView(views.APIView):
                         max_combo=0
                     )
             sala.save()
+            if saltar:
+                return Response({"status": "Pregunta saltada"})
             return Response({"status": "Ganaste el punto"})
         else:
             # Penalizar

@@ -23,3 +23,6 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Log local de Vite (copia de evidencia, no versionar)
+backend/frontend_logs.txt

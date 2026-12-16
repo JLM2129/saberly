@@ -27,9 +27,12 @@ class ImportIcfesJsonTests(TestCase):
                                 "tipo": "seleccion_unica",
                                 "dificultad": "facil",
                                 "competencia": "interpretar",
+                                "explicacion": "La suma de dos y dos es cuatro.",
                                 "opciones": [
                                     {"texto": "3", "es_correcta": False},
                                     {"texto": "4", "es_correcta": True},
+                                    {"texto": "5", "es_correcta": False},
+                                    {"texto": "6", "es_correcta": False},
                                 ],
                             },
                             {
@@ -37,9 +40,12 @@ class ImportIcfesJsonTests(TestCase):
                                 "tipo": "seleccion_unica",
                                 "dificultad": "facil",
                                 "competencia": "interpretar",
+                                "explicacion": "La suma de tres y tres es seis.",
                                 "opciones": [
                                     {"texto": "5", "es_correcta": False},
                                     {"texto": "6", "es_correcta": True},
+                                    {"texto": "7", "es_correcta": False},
+                                    {"texto": "8", "es_correcta": False},
                                 ],
                             },
                         ],
@@ -53,5 +59,10 @@ class ImportIcfesJsonTests(TestCase):
 
             self.assertEqual(Area.objects.filter(nombre="Matemáticas").count(), 1)
             self.assertEqual(Pregunta.objects.filter(area__nombre="Matemáticas").count(), 2)
-            self.assertEqual(OpcionRespuesta.objects.count(), 4)
+            self.assertEqual(OpcionRespuesta.objects.count(), 8)
+            self.assertEqual(
+                set(Pregunta.objects.values_list('eligibility_status', flat=True)),
+                {'pending'},
+            )
+            self.assertFalse(Pregunta.objects.filter(active=True).exists())
             self.assertIn("sample.json", stdout.getvalue())

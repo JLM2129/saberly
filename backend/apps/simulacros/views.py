@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from django.utils import timezone
 from .models import Simulacro, DetalleSimulacro
 from apps.preguntas.models import Pregunta, OpcionRespuesta, ProgresoDebilidad
+from apps.preguntas.services.question_lifecycle import accessible_official_questions
 from .serializers import SimulacroSerializer
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,6 @@ class SimulacroViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        print(f"DEBUG: get_queryset user={self.request.user} id={self.request.user.id}")
         qs = (
             Simulacro.objects
             .filter(usuario=self.request.user)
@@ -96,17 +96,18 @@ class GenerarSimulacroView(views.APIView):
         restante = total_preguntas % num_areas
 
         preguntas_finales = []
+        available_questions = accessible_official_questions(request.user)
         
         for i, area in enumerate(areas):
             cantidad_a_tomar = preguntas_por_area + (restante if i == 0 else 0)
             
-            qs_con_img = list(Pregunta.objects.filter(area=area, active=True).filter(
+            qs_con_img = list(available_questions.filter(area=area).filter(
                 Q(contexto__archivo__isnull=False) & ~Q(contexto__archivo='') |
                 Q(imagen_url__isnull=False) & ~Q(imagen_url='')
             ).order_by('?'))
 
             ids_con_img = set(p.id for p in qs_con_img)
-            qs_sin_img = list(Pregunta.objects.filter(area=area, active=True).exclude(id__in=ids_con_img).order_by('?'))
+            qs_sin_img = list(available_questions.filter(area=area).exclude(id__in=ids_con_img).order_by('?'))
 
             cuota_img = min(len(qs_con_img), max(1, int(cantidad_a_tomar * 0.35)))
             tomadas_img = qs_con_img[:cuota_img]
@@ -244,7 +245,9 @@ class SincronizarOfflineView(views.APIView):
                 continue
 
             # Buscar pregunta oficial por texto de enunciado (exacto o similar)
-            pregunta_obj = Pregunta.objects.filter(enunciado=enunciado).first()
+            pregunta_obj = accessible_official_questions(request.user).filter(
+                enunciado=enunciado,
+            ).first()
 
             if pregunta_obj and pregunta_obj.pk not in preguntas_incluidas:
                 preguntas_incluidas.add(pregunta_obj.pk)

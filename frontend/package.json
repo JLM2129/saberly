@@ -9,6 +9,7 @@
     "build:capacitor": "npm run build && npx cap copy android",
     "open:android": "npx cap open android",
     "lint": "eslint .",
+    "test": "node --test src/services/authorizedJson.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

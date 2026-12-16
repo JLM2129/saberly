@@ -2,6 +2,7 @@ from django.db.models import Avg, Count, Q, F, FloatField, ExpressionWrapper
 from django.contrib.auth import get_user_model
 from apps.simulacros.models import Simulacro, DetalleSimulacro
 from apps.preguntas.models import Area, Pregunta, ProgresoDebilidad
+from apps.users.models import InstitutionMembership
 
 User = get_user_model()
 
@@ -281,25 +282,32 @@ def obtener_salud_banco_preguntas():
     (tasa de acierto < 20% o > 95% a nivel nacional).
     """
     preguntas = Pregunta.objects.filter(active=True)
+    # Una sola consulta agregada en lugar de varias consultas por pregunta.
+    evaluadas = (
+        preguntas
+        .select_related('area')
+        .annotate(
+            total_respuestas=Count('detallesimulacro'),
+            total_correctas=Count('detallesimulacro', filter=Q(detallesimulacro__es_correcta=True)),
+        )
+        .filter(total_respuestas__gte=5)  # Mínimo 5 respuestas para poder evaluar estadísticamente
+    )
     anomalias = []
 
-    for preg in preguntas:
-        detalles = DetalleSimulacro.objects.filter(pregunta=preg)
-        total = detalles.count()
-        if total >= 5: # Mínimo 5 respuestas para poder evaluar estadísticamente
-            correctas = detalles.filter(es_correcta=True).count()
-            tasa_acierto = round((correctas / total) * 100.0, 1)
+    for preg in evaluadas:
+        total = preg.total_respuestas
+        tasa_acierto = round((preg.total_correctas / total) * 100.0, 1)
 
-            if tasa_acierto < 20.0 or tasa_acierto > 95.0:
-                motivo = "Extremadamente difícil o ambigua" if tasa_acierto < 20.0 else "Demasiado fácil o trivial"
-                anomalias.append({
-                    'pregunta_id': preg.id,
-                    'enunciado': preg.enunciado[:80] + '…',
-                    'area': preg.area.nombre if preg.area else 'General',
-                    'respuestas_totales': total,
-                    'tasa_acierto_porcentaje': tasa_acierto,
-                    'motivo': motivo
-                })
+        if tasa_acierto < 20.0 or tasa_acierto > 95.0:
+            motivo = "Extremadamente difícil o ambigua" if tasa_acierto < 20.0 else "Demasiado fácil o trivial"
+            anomalias.append({
+                'pregunta_id': preg.id,
+                'enunciado': preg.enunciado[:80] + '…',
+                'area': preg.area.nombre if preg.area else 'General',
+                'respuestas_totales': total,
+                'tasa_acierto_porcentaje': tasa_acierto,
+                'motivo': motivo
+            })
 
     anomalias.sort(key=lambda x: x['tasa_acierto_porcentaje'])
     return {
@@ -315,7 +323,7 @@ def obtener_adopcion_global():
     """
     total_estudiantes = User.objects.filter(is_teacher=False, is_staff=False, is_superuser=False).count()
     total_docentes = User.objects.filter(is_teacher=True).count()
-    colegios_registrados = User.objects.exclude(school='').values('school').distinct().count()
+    colegios_registrados = InstitutionMembership.objects.values('institution_id').distinct().count()
     total_simulacros = Simulacro.objects.filter(completado=True).count()
     
     promedio_nacional = Simulacro.objects.filter(completado=True).aggregate(Avg('puntaje_total'))['puntaje_total__avg'] or 0.0

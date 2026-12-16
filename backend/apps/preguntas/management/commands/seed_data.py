@@ -1,5 +1,6 @@
 from django.core.management.base import BaseCommand
 from apps.preguntas.models import Area, SubArea, Pregunta, OpcionRespuesta
+from apps.preguntas.services.question_lifecycle import content_fingerprint
 import random
 
 class Command(BaseCommand):
@@ -39,7 +40,10 @@ class Command(BaseCommand):
                 enunciado=f"Pregunta de prueba #{i+1} para {subarea.nombre}. ¿Cuál es la opción correcta?",
                 tipo='seleccion_multiple',
                 dificultad=random.choice(['facil', 'media', 'dificil']),
-                explicacion="Esta es una explicación de prueba generada automáticamente."
+                explicacion="Esta es una explicación de prueba generada automáticamente.",
+                origin='other',
+                active=False,
+                eligibility_status='pending',
             )
             
             # Create 4 options
@@ -50,4 +54,6 @@ class Command(BaseCommand):
                     texto=f"Opción {chr(65+j)}", # A, B, C, D
                     es_correcta=(j == correct_idx)
                 )
+            p.content_fingerprint = content_fingerprint(p)
+            p.save(update_fields=['content_fingerprint'])
         self.stdout.write(f'    Added 5 questions to {subarea.nombre}')

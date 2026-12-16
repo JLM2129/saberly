@@ -53,7 +53,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='learningobservation',
             constraint=models.CheckConstraint(
-                condition=models.Q(diagnosis_processing_status__in=[
+                check=models.Q(diagnosis_processing_status__in=[
                     'not_required', 'pending', 'completed', 'failed',
                 ]),
                 name='learning_observation_diagnosis_processing_status_valid',
@@ -62,21 +62,21 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='errordiagnosis',
             constraint=models.CheckConstraint(
-                condition=models.Q(error_type__in=ERROR_TYPES),
+                check=models.Q(error_type__in=ERROR_TYPES),
                 name='error_diagnosis_type_in_taxonomy',
             ),
         ),
         migrations.AddConstraint(
             model_name='errordiagnosis',
             constraint=models.CheckConstraint(
-                condition=models.Q(status__in=['pending', 'confirmed', 'refuted']),
+                check=models.Q(status__in=['pending', 'confirmed', 'refuted']),
                 name='error_diagnosis_status_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='errordiagnosis',
             constraint=models.CheckConstraint(
-                condition=models.Q(source='validated_option_mapping'),
+                check=models.Q(source='validated_option_mapping'),
                 name='error_diagnosis_source_valid',
             ),
         ),
@@ -96,21 +96,21 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='errordiagnosisreviewevent',
             constraint=models.CheckConstraint(
-                condition=models.Q(previous_status__in=['pending', 'confirmed', 'refuted']),
+                check=models.Q(previous_status__in=['pending', 'confirmed', 'refuted']),
                 name='diagnosis_review_previous_status_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='errordiagnosisreviewevent',
             constraint=models.CheckConstraint(
-                condition=models.Q(new_status__in=['confirmed', 'refuted']),
+                check=models.Q(new_status__in=['confirmed', 'refuted']),
                 name='diagnosis_review_new_status_valid',
             ),
         ),
         migrations.AddConstraint(
             model_name='errordiagnosisreviewevent',
             constraint=models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(previous_status='pending', new_status__in=['confirmed', 'refuted'])
                     | models.Q(previous_status='confirmed', new_status='refuted')
                     | models.Q(previous_status='refuted', new_status='confirmed')
@@ -121,7 +121,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='errordiagnosisreviewevent',
             constraint=models.CheckConstraint(
-                condition=~models.Q(justification=''),
+                check=~models.Q(justification=''),
                 name='diagnosis_review_justification_nonempty',
             ),
         ),

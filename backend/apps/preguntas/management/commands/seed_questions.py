@@ -1,5 +1,6 @@
 from django.core.management.base import BaseCommand
 from apps.preguntas.models import Area, SubArea, Pregunta, OpcionRespuesta
+from apps.preguntas.services.question_lifecycle import content_fingerprint
 
 class Command(BaseCommand):
     help = 'Seeds the database with diverse ICFES questions (English Parts, etc)'
@@ -148,7 +149,11 @@ class Command(BaseCommand):
                             enunciado=preg_d['enunciado'],
                             tipo=preg_d.get('tipo', 'seleccion_multiple'),
                             dificultad=preg_d.get('dificultad', 'media'),
-                            imagen_url=preg_d.get('imagen_url', None)
+                            imagen_url=preg_d.get('imagen_url', None),
+                            explicacion=preg_d.get('explicacion', ''),
+                            origin='official_import',
+                            active=False,
+                            eligibility_status='pending',
                         )
                         
                         opciones = preg_d['opciones']
@@ -158,6 +163,8 @@ class Command(BaseCommand):
                                 texto=op['texto'],
                                 es_correcta=op['correcta']
                             )
+                        p.content_fingerprint = content_fingerprint(p)
+                        p.save(update_fields=['content_fingerprint'])
                         count_created += 1
 
         self.stdout.write(self.style.SUCCESS(f'Successfully added {count_created} new diverse questions.'))

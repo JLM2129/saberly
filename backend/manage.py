@@ -3,8 +3,19 @@
 import os
 import sys
 
+DEV_COMMANDS = {'runserver', 'test'}
+
+
+def apply_dev_defaults(argv, environ):
+    if len(argv) > 1 and argv[1] in DEV_COMMANDS:
+        environ.setdefault('DJANGO_DEBUG', 'True')
+
+
 def main():
     """Run administrative tasks."""
+    from dotenv import load_dotenv
+    load_dotenv()
+    apply_dev_defaults(sys.argv, os.environ)
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
     try:
         from django.core.management import execute_from_command_line
