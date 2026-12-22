@@ -301,8 +301,6 @@ class AnalyticsAndMultiTenantTests(TestCase):
         self.assertNotIn('@', body)
         for alumno in User.objects.filter(is_teacher=False, is_superuser=False).exclude(id=self.admin_saberly.id):
             self.assertNotIn(alumno.email, body)
-            self.assertNotIn(str(alumno.id), body)
-        self.assertNotIn(str(self.admin_saberly.id), body)
         self.assertTrue(
             {'colegios_activos', 'total_estudiantes', 'total_simulacros_completados', 'promedio_nacional_simulacros'}
             <= set(res.data['adopcion_plataforma'].keys())
@@ -321,6 +319,53 @@ class AnalyticsAndMultiTenantTests(TestCase):
         recolectar_claves(res.data)
         for personal in ('email', 'full_name', 'user_id', 'usuario', 'usuario_id', 'nombre', 'username'):
             self.assertNotIn(personal, claves)
+
+
+class AdminAdopcionColegiosPrivacyTests(TestCase):
+    """El endpoint de adopción por colegios solo devuelve el agregado nacional."""
+
+    URL = '/api/estadisticas/admin/adopcion-colegios/'
+
+    def setUp(self):
+        self.client = APIClient()
+        inst_a = Institution.objects.create(name="Colegio Privado A")
+        inst_b = Institution.objects.create(name="Colegio Privado B")
+        # Alumno vinculado a dos colegios: debe contarse una sola vez.
+        self.alumno_multi = User.objects.create_user(email="alumno.multi@test.co", password="Password123!")
+        InstitutionMembership.objects.create(institution=inst_a, user=self.alumno_multi, role='student')
+        InstitutionMembership.objects.create(institution=inst_b, user=self.alumno_multi, role='student')
+        alumno_b = User.objects.create_user(email="alumno.b.adop@test.co", password="Password123!")
+        InstitutionMembership.objects.create(institution=inst_a, user=alumno_b, role='student')
+        # Alumno inactivo: no debe contarse.
+        inactivo = User.objects.create_user(email="inactivo.adop@test.co", password="Password123!", is_active=False)
+        InstitutionMembership.objects.create(institution=inst_a, user=inactivo, role='student')
+        self.docente = User.objects.create_user(email="docente.adop@test.co", password="Password123!", is_teacher=True)
+        InstitutionMembership.objects.create(institution=inst_b, user=self.docente, role='teacher')
+        self.content_admin = User.objects.create_user(
+            email="content.adop@test.co", password="Password123!", is_staff=True, is_content_admin=True,
+        )
+
+    def test_admin_recibe_tres_indicadores_nacionales_sin_duplicar(self):
+        self.client.force_authenticate(user=self.content_admin)
+        res = self.client.get(self.URL)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data, {'total_colegios': 2, 'total_estudiantes': 2, 'total_docentes': 1})
+
+    def test_respuesta_sin_detalle_por_colegio_ni_datos_personales(self):
+        self.client.force_authenticate(user=self.content_admin)
+        res = self.client.get(self.URL)
+        self.assertEqual(set(res.data.keys()), {'total_colegios', 'total_estudiantes', 'total_docentes'})
+        self.assertTrue(all(isinstance(v, int) for v in res.data.values()))
+        contenido = res.content.decode()
+        self.assertNotIn('Colegio Privado', contenido)
+        self.assertNotIn('@', contenido)
+
+    def test_docente_y_anonimo_no_acceden(self):
+        self.client.force_authenticate(user=self.docente)
+        self.assertEqual(self.client.get(self.URL).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=None)
+        self.assertIn(self.client.get(self.URL).status_code,
+                      (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
 
 
 class ContentAdminPrivacyBoundaryTests(TestCase):

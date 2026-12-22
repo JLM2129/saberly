@@ -39,7 +39,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(content_digest='')
                     | models.Q(content_digest__regex=r'^[0-9A-Fa-f]{64}$')
                 ),
@@ -49,7 +49,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     ~models.Q(decision='approved')
                     | (
                         models.Q(resultado_estructural='approved')
@@ -68,7 +68,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     ~models.Q(decision='rejected')
                     | (
                         models.Q(resultado_estructural='rejected')

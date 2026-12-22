@@ -20,7 +20,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(provenance_contract_version__isnull=True)
                     | (
                         models.Q(provenance_contract_version=1)

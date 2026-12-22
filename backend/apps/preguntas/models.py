@@ -482,14 +482,14 @@ class Pregunta(models.Model):
         ordering = ['-created_at']
         constraints = [
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(scope='general', institution__isnull=True)
                     | models.Q(scope='institutional', institution__isnull=False)
                 ),
                 name='question_scope_institution_consistent',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(scope='general')
                     | models.Q(scope='institutional', origin='teacher', origin__isnull=False)
                 ),
@@ -688,13 +688,13 @@ class OpcionRespuesta(models.Model):
         ordering = ['orden', 'id']
         constraints = [
             models.CheckConstraint(
-                check=models.Q(diagnostic_error_type__in=[''] + [
+                condition=models.Q(diagnostic_error_type__in=[''] + [
                     value for value, _ in ERROR_DIAGNOSIS_CHOICES
                 ]),
                 name='diagnostic_mapping_category_in_taxonomy',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     (
                         models.Q(diagnostic_mapping_validated=False)
                         & models.Q(diagnostic_validated_at__isnull=True)
@@ -1024,7 +1024,7 @@ class IncorporacionPreguntaIA(models.Model):
         verbose_name_plural = 'Incorporaciones de preguntas IA'
         constraints = [
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(pregunta_ia__isnull=False, pregunta_origen__isnull=True)
                     | models.Q(pregunta_ia__isnull=True, pregunta_origen__isnull=False)
                 ),
@@ -1218,57 +1218,57 @@ class EvaluacionPreguntaIA(models.Model):
         ordering = ['-evaluada_at', '-id']
         constraints = [
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(pregunta_ia__isnull=False, pregunta__isnull=True)
                     | models.Q(pregunta_ia__isnull=True, pregunta__isnull=False)
                 ),
                 name='eval_pregunta_ia_exactly_one_source',
             ),
             models.CheckConstraint(
-                check=models.Q(decision__in=[
+                condition=models.Q(decision__in=[
                     value for value, _ in EVALUATION_DECISION_CHOICES
                 ]),
                 name='eval_pregunta_ia_decision_valid',
             ),
             models.CheckConstraint(
-                check=models.Q(resultado_estructural__in=[
+                condition=models.Q(resultado_estructural__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_estructural_valid',
             ),
             models.CheckConstraint(
-                check=models.Q(resultado_determinista__in=[
+                condition=models.Q(resultado_determinista__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_determinista_valid',
             ),
             models.CheckConstraint(
-                check=models.Q(resultado_pedagogico__in=[
+                condition=models.Q(resultado_pedagogico__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_pedagogico_valid',
             ),
             models.CheckConstraint(
-                check=models.Q(resultado_curricular__in=[
+                condition=models.Q(resultado_curricular__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_curricular_valid',
             ),
             models.CheckConstraint(
-                check=models.Q(resultado_duplicados__in=[
+                condition=models.Q(resultado_duplicados__in=[
                     value for value, _ in EVALUATION_DIMENSION_RESULT_CHOICES
                 ]),
                 name='eval_pregunta_ia_duplicados_valid',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(content_digest='')
                     | models.Q(content_digest__regex=r'^[0-9A-Fa-f]{64}$')
                 ),
                 name='eval_pregunta_ia_content_digest_format',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     ~models.Q(decision='approved')
                     | (
                         models.Q(resultado_estructural='approved')
@@ -1284,7 +1284,7 @@ class EvaluacionPreguntaIA(models.Model):
                 name='eval_pregunta_ia_approved_decision_coherent',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     ~models.Q(decision='rejected')
                     | (
                         models.Q(resultado_estructural='rejected')
@@ -1297,7 +1297,7 @@ class EvaluacionPreguntaIA(models.Model):
                 name='eval_pregunta_ia_rejected_decision_coherent',
             ),
             models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(provenance_contract_version__isnull=True)
                     | (
                         models.Q(provenance_contract_version=1)

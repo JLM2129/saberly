@@ -66,7 +66,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='pregunta',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(scope='general', institution__isnull=True)
                     | models.Q(scope='institutional', institution__isnull=False)
                 ),

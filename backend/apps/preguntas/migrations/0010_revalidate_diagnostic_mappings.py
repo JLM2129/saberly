@@ -56,14 +56,14 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='opcionrespuesta',
             constraint=models.CheckConstraint(
-                check=models.Q(diagnostic_error_type__in=[''] + ERROR_TYPES),
+                condition=models.Q(diagnostic_error_type__in=[''] + ERROR_TYPES),
                 name='diagnostic_mapping_category_in_taxonomy',
             ),
         ),
         migrations.AddConstraint(
             model_name='opcionrespuesta',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(
                         diagnostic_mapping_validated=False,
                         diagnostic_validated_by__isnull=True,

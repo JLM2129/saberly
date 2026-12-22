@@ -34,7 +34,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='evaluacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(pregunta_ia__isnull=False, pregunta__isnull=True)
                     | models.Q(pregunta_ia__isnull=True, pregunta__isnull=False)
                 ),
@@ -109,7 +109,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='incorporacionpreguntaia',
             constraint=models.CheckConstraint(
-                check=(
+                condition=(
                     models.Q(pregunta_ia__isnull=False, pregunta_origen__isnull=True)
                     | models.Q(pregunta_ia__isnull=True, pregunta_origen__isnull=False)
                 ),

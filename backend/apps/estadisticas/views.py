@@ -2,7 +2,7 @@ from rest_framework import views, status, permissions
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Q
 from apps.simulacros.models import Simulacro, DetalleSimulacro
 from apps.preguntas.models import Pregunta, Area, OpcionRespuesta, Contexto, ProgresoDebilidad
 from apps.preguntas.services.question_lifecycle import accessible_official_questions
@@ -287,27 +287,25 @@ class AdminSaludPreguntasView(views.APIView):
 
 
 class AdminAdopcionColegiosView(views.APIView):
+    """
+    Indicadores nacionales de adopción. Universo: membresías institucionales de usuarios activos.
+
+    - total_colegios: instituciones con al menos una membresía del universo.
+    - total_estudiantes: usuarios activos con membresía 'student' que no son docentes ni staff.
+    - total_docentes: usuarios activos con membresía 'teacher' o marcados como docentes (is_teacher).
+
+    Cada usuario e institución se cuenta una sola vez. Los usuarios inactivos quedan excluidos.
+    No se exponen nombres, ids ni conteos por colegio: el desglose por institución requiere
+    antes un diseño de privacidad y autorización.
+    """
     permission_classes = [permissions.IsAuthenticated, IsSaberlyAdmin]
 
     def get(self, request):
-        colegios = (
-            InstitutionMembership.objects.values('institution_id', 'institution__name')
-            .annotate(
-                total_estudiantes=Count('user', filter=Q(role='student', user__is_teacher=False, user__is_staff=False), distinct=True),
-                total_docentes=Count('user', filter=Q(role='teacher') | Q(user__is_teacher=True), distinct=True),
-            )
-            .order_by('-total_estudiantes', 'institution__name')
-        )
-        colegios_data = [
-            {
-                'school': fila['institution__name'],
-                'total_estudiantes': fila['total_estudiantes'],
-                'total_docentes': fila['total_docentes'],
-            }
-            for fila in colegios
-        ]
-
+        membresias = InstitutionMembership.objects.filter(user__is_active=True).order_by()
+        estudiantes = membresias.filter(role='student', user__is_teacher=False, user__is_staff=False)
+        docentes = membresias.filter(Q(role='teacher') | Q(user__is_teacher=True))
         return Response({
-            'total_colegios': len(colegios_data),
-            'colegios': colegios_data
+            'total_colegios': membresias.values('institution_id').distinct().count(),
+            'total_estudiantes': estudiantes.values('user_id').distinct().count(),
+            'total_docentes': docentes.values('user_id').distinct().count(),
         })
