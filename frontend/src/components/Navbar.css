@@ -1,0 +1,354 @@
+.site-header {
+  --nav-active: var(--primary);
+  --nav-accent: var(--accent);
+  --nav-warning: #eab308;
+  position: fixed;
+  top: 0;
+  z-index: 10;
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: var(--spacing-md) var(--nav-pad-x, var(--spacing-xl));
+  /* Fondo opaco del tema: algunas páginas tienen fondos oscuros también en el tema claro. */
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--glass-border);
+}
+
+@supports (color: color-mix(in srgb, red, blue)) {
+  .site-header--low-primary {
+    --nav-active: color-mix(in srgb, var(--primary) 72%, var(--text-main));
+  }
+
+  .site-header--low-accent {
+    --nav-accent: color-mix(in srgb, var(--accent) 52%, var(--text-main));
+  }
+
+  .site-header--low-warning {
+    --nav-warning: color-mix(in srgb, #eab308 50%, var(--text-main));
+  }
+}
+
+/* App.css fija el hover con !important y el color primario sin ajustar. */
+.site-header .nav-item:hover {
+  color: var(--nav-active) !important;
+}
+
+.site-header .site-logo h2 {
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: -0.05em;
+  color: var(--text-main);
+}
+
+.site-header .site-logo h2 span {
+  color: var(--primary);
+}
+
+.site-menu-toggle {
+  display: none;
+}
+
+.site-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--nav-gap, var(--spacing-md));
+}
+
+.site-header .site-nav__link,
+.site-header .site-nav__status {
+  white-space: nowrap;
+}
+
+.site-header .site-nav__link {
+  font-size: var(--nav-font, 1em);
+}
+
+.site-header .site-nav__role {
+  color: var(--nav-accent);
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+
+.site-header .site-nav__role--teacher {
+  background: rgba(168, 85, 247, 0.1);
+  border: 1px solid rgba(168, 85, 247, 0.2);
+}
+
+.site-header .site-nav__role--admin {
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.2);
+}
+
+.site-nav__divider {
+  width: 1px;
+  height: 20px;
+  background: var(--glass-border);
+  margin: 0 var(--nav-side-margin, 8px);
+}
+
+.site-nav__account {
+  display: flex;
+  align-items: center;
+  gap: var(--nav-gap, 15px);
+}
+
+.site-header .site-nav__profile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 2px 8px;
+  text-align: right;
+  border-radius: var(--radius-sm);
+  transition: background 0.2s ease;
+}
+
+.site-header .site-nav__profile:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.site-nav__avatar {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+}
+
+.site-header img.site-nav__avatar {
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.site-nav__avatar--initial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main);
+  font-weight: 700;
+}
+
+.site-nav__identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  /* Interlineado corto: con sesión la cabecera de escritorio no supera los 100px que reservan las páginas. */
+  line-height: 1.3;
+}
+
+.site-nav__name {
+  max-width: var(--nav-name-width, 220px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--nav-active);
+}
+
+.site-nav__role-label {
+  white-space: nowrap;
+  font-size: 0.65rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.site-nav__logout {
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text-muted);
+  font-weight: 500;
+  font-size: 0.8rem;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+
+.site-header .site-nav__login {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.site-header .site-nav__register {
+  padding: 8px 16px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+/* El hover global (a:hover, .btn-primary:hover) cambiaba texto y fondo y dejaba el botón ilegible. */
+.site-header .site-nav__register:hover {
+  color: #ffffff;
+  background-color: var(--primary);
+}
+
+.site-header--bright-primary .site-nav__register,
+.site-header--bright-primary .site-nav__register:hover {
+  color: var(--bg-app);
+}
+
+.site-menu-backdrop {
+  display: none;
+}
+
+.site-nav__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: var(--nav-side-margin, 8px);
+  padding: 4px 12px;
+  border-radius: 20px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.site-nav__status.is-offline {
+  border-color: #eab308;
+  background: rgba(234, 179, 8, 0.1);
+  color: var(--nav-warning);
+}
+
+.site-nav__status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+/* index.css quita el outline de los botones: se restituye para teclado. */
+.site-header a:focus-visible,
+.site-header button:focus-visible {
+  outline: 2px solid var(--text-main);
+  outline-offset: 2px;
+}
+
+/* Las variables --nav-* solo se definen cuando los enlaces por rol no caben en escritorio. */
+@media (min-width: 1200px) and (max-width: 1279.98px) {
+  .site-header--teacher {
+    --nav-pad-x: 1rem;
+    --nav-gap: 0.6rem;
+    --nav-font: 0.9rem;
+    --nav-side-margin: 0;
+    --nav-name-width: 120px;
+  }
+}
+
+@media (min-width: 1200px) and (max-width: 1599.98px) {
+  .site-header--admin {
+    --nav-pad-x: 1rem;
+    --nav-gap: 0.6rem;
+    --nav-font: 0.9rem;
+    --nav-side-margin: 0;
+    --nav-name-width: 120px;
+  }
+}
+
+@media (max-width: 1199.98px) {
+  .site-header {
+    padding: 0.75rem 1rem;
+  }
+
+  .site-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    font-size: 1.4rem;
+    color: var(--text-main);
+    background: transparent;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+  }
+
+  .site-menu-backdrop {
+    display: block;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    background: rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+  }
+
+  .site-nav {
+    display: none;
+    position: absolute;
+    z-index: 1;
+    top: 100%;
+    left: 0;
+    right: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.25rem;
+    max-height: calc(100vh - 4.5rem);
+    max-height: calc(100dvh - 4.5rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-bottom: 4rem;
+    padding: 0.75rem 1rem 0;
+    background: var(--bg-app);
+    border-bottom: 1px solid var(--glass-border);
+    box-shadow: 0 12px 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .site-nav.is-open {
+    display: flex;
+  }
+
+  .site-nav > * {
+    flex-shrink: 0;
+  }
+
+  .site-header .site-nav__link,
+  .site-header .site-nav__register,
+  .site-header .site-nav__profile {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .site-header .site-nav__register {
+    justify-content: center;
+  }
+
+  .site-nav__divider {
+    width: 100%;
+    height: 1px;
+    margin: 0.25rem 0;
+  }
+
+  /* Sin caja propia: así "Cerrar Sesión" puede quedar fijo al pie del panel con scroll. */
+  .site-nav__account {
+    display: contents;
+  }
+
+  .site-header .site-nav__profile {
+    text-align: left;
+  }
+
+  .site-nav__name {
+    max-width: 100%;
+  }
+
+  .site-nav__logout {
+    position: sticky;
+    bottom: 0;
+    min-height: 44px;
+    font-size: 0.95rem;
+    background: var(--bg-card);
+    color: var(--text-main);
+  }
+
+  .site-nav__status {
+    align-self: flex-start;
+    min-height: 44px;
+    margin: 0.25rem 0 0.75rem;
+  }
+}

@@ -1,11 +1,39 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { NavLink, Link, useNavigate, useLocation } from 'react-router-dom';
 import { checkBackendConnection } from '../services/api';
 import { isAuthenticated, logout } from '../services/auth';
 import { useMode } from '../context/ModeContext';
+import './Navbar.css';
 // import axios from 'axios'; // Eliminado para evitar problemas de dependencias
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8001/api').replace(/\/$/, '');
+
+const luminance = (hex) => {
+    const channels = hex.trim().replace('#', '').match(/.{2}/g) || [];
+    const [r, g, b] = channels.map((channel) => {
+        const value = parseInt(channel, 16) / 255;
+        return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+const contrast = (a, b) => {
+    const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (light + 0.05) / (dark + 0.05);
+};
+
+// Marca solo los colores del tema activo que no alcanzan 4.5:1; Navbar.css los corrige.
+const contrastClasses = () => {
+    const styles = getComputedStyle(document.documentElement);
+    const [background, primary, accent] = ['--bg-app', '--primary', '--accent']
+        .map((name) => styles.getPropertyValue(name));
+    return [
+        contrast(primary, background) < 4.5 && ' site-header--low-primary',
+        contrast(accent, background) < 4.5 && ' site-header--low-accent',
+        contrast('#eab308', background) < 4.5 && ' site-header--low-warning',
+        contrast('#ffffff', primary) < 4.5 && ' site-header--bright-primary',
+    ].filter(Boolean).join('');
+};
 
 export default function Navbar() {
     const { isOffline, toggleMode } = useMode();
@@ -15,10 +43,22 @@ export default function Navbar() {
     const [isTeacher, setIsTeacher] = useState(false);
     const [isContentAdmin, setIsContentAdmin] = useState(false);
     const [profileLoaded, setProfileLoaded] = useState(false);
+    const [menuOpen, setMenuOpen] = useState(false);
+    const menuToggleRef = useRef(null);
+    const [contrastFixes, setContrastFixes] = useState('');
     const navigate = useNavigate();
 
+    // El tema se aplica como variables CSS en <html> y puede cambiar sin recargar.
+    useEffect(() => {
+        const update = () => setContrastFixes(contrastClasses());
+        update();
+        const observer = new MutationObserver(update);
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+        return () => observer.disconnect();
+    }, []);
+
     const navLinkStyle = ({ isActive }) => ({
-        color: isActive ? 'var(--primary)' : 'var(--text-muted)',
+        color: isActive ? 'var(--nav-active)' : 'var(--text-muted)',
         fontWeight: isActive ? '700' : '500',
         textDecoration: 'none',
         transition: 'all 0.2s ease'
@@ -115,169 +155,146 @@ export default function Navbar() {
         setIsTeacher(false);
         setIsContentAdmin(false);
         setUser(null);
+        setMenuOpen(false);
         navigate('/login');
     };
 
     const location = useLocation();
     const isSimulacroRunner = location.pathname.match(/^\/simulacro\/[^\/]+$/);
 
+    useEffect(() => {
+        setMenuOpen(false);
+    }, [location.pathname]);
+
+    useEffect(() => {
+        if (!menuOpen) return undefined;
+        const handleKeyDown = (event) => {
+            if (event.key === 'Escape') {
+                setMenuOpen(false);
+                menuToggleRef.current?.focus();
+            }
+        };
+        document.addEventListener('keydown', handleKeyDown);
+        return () => document.removeEventListener('keydown', handleKeyDown);
+    }, [menuOpen]);
+
+    // Al elegir un enlace del panel colapsado se cierra y el foco vuelve al botón de menú.
+    const handleMenuClick = (event) => {
+        if (menuOpen && event.target.closest('a')) {
+            setMenuOpen(false);
+            menuToggleRef.current?.focus();
+        }
+    };
+
+    // Si el foco sale de la cabecera con el panel abierto, se cierra para no taparlo.
+    const handleHeaderBlur = (event) => {
+        if (menuOpen && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+            setMenuOpen(false);
+        }
+    };
+
     if (isSimulacroRunner) {
         return null;
     }
 
+    const displayName = user?.full_name || user?.email?.split('@')[0] || 'Usuario';
+    // Administradores y docentes tienen más enlaces y necesitan un escritorio más compacto.
+    const roleClass = !isAuth ? '' : isContentAdmin ? ' site-header--admin' : isTeacher ? ' site-header--teacher' : '';
+
     return (
-        <header style={{
-            padding: 'var(--spacing-md) var(--spacing-xl)',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            position: 'fixed',
-            width: '100%',
-            top: 0,
-            zIndex: 10,
-            backdropFilter: 'blur(10px)',
-            borderBottom: '1px solid var(--glass-border)'
-        }}>
-            <Link to="/" style={{ textDecoration: 'none' }}>
-                <h2 style={{ fontSize: '1.5rem', fontWeight: '800', letterSpacing: '-0.05em', color: 'var(--text-main)' }}>
-                    Saber<span style={{ color: 'var(--primary)' }}>ly</span>
+        <header className={`site-header${roleClass}${contrastFixes}`} onBlur={handleHeaderBlur}>
+            <Link to="/" className="site-logo" onClick={() => setMenuOpen(false)}>
+                <h2>
+                    Saber<span>ly</span>
                 </h2>
             </Link>
-            <nav style={{ display: 'flex', gap: 'var(--spacing-md)', alignItems: 'center' }}>
-                <NavLink to="/" style={navLinkStyle} className="nav-item" end>Inicio</NavLink>
-                <NavLink to="/simulacros" style={navLinkStyle} className="nav-item">Simulacros</NavLink>
-                <NavLink to="/desafios" style={navLinkStyle} className="nav-item">Desafíos</NavLink>
-                <NavLink to="/estadisticas" style={navLinkStyle} className="nav-item">Estadísticas</NavLink>
+            <button
+                type="button"
+                ref={menuToggleRef}
+                className="site-menu-toggle"
+                aria-label="Menú"
+                aria-expanded={menuOpen}
+                aria-controls="site-nav"
+                onClick={() => setMenuOpen(open => !open)}
+            >
+                <span aria-hidden="true">{menuOpen ? '✕' : '☰'}</span>
+            </button>
+            {menuOpen && (
+                <div className="site-menu-backdrop" aria-hidden="true" onClick={() => setMenuOpen(false)}></div>
+            )}
+            <nav
+                id="site-nav"
+                className={`site-nav${menuOpen ? ' is-open' : ''}`}
+                aria-label="Principal"
+                onClick={handleMenuClick}
+            >
+                <NavLink to="/" style={navLinkStyle} className="nav-item site-nav__link" end>Inicio</NavLink>
+                <NavLink to="/simulacros" style={navLinkStyle} className="nav-item site-nav__link">Simulacros</NavLink>
+                <NavLink to="/desafios" style={navLinkStyle} className="nav-item site-nav__link">Desafíos</NavLink>
+                <NavLink to="/estadisticas" style={navLinkStyle} className="nav-item site-nav__link">Estadísticas</NavLink>
 
                 {/* Mostrar enlace al panel de docentes si el usuario es docente */}
                 {isAuth && isTeacher && (
-                    <Link
-                        to="/teacher-panel"
-                        style={{
-                            color: 'var(--accent)',
-                            fontWeight: '600',
-                            padding: '6px 12px',
-                            background: 'rgba(168, 85, 247, 0.1)',
-                            borderRadius: '6px',
-                            border: '1px solid rgba(168, 85, 247, 0.2)'
-                        }}
-                    >
+                    <Link to="/teacher-panel" className="site-nav__link site-nav__role site-nav__role--teacher">
                         📚 Panel Docente
                     </Link>
                 )}
 
                 {isAuth && isContentAdmin && (
-                    <Link
-                        to="/content-admin"
-                        style={{
-                            color: 'var(--accent)',
-                            fontWeight: '600',
-                            padding: '6px 12px',
-                            background: 'rgba(59, 130, 246, 0.1)',
-                            borderRadius: '6px',
-                            border: '1px solid rgba(59, 130, 246, 0.2)'
-                        }}
-                    >
+                    <Link to="/content-admin" className="site-nav__link site-nav__role site-nav__role--admin">
                         ⚙️ Importador Masivo
                     </Link>
                 )}
 
-                <div style={{ width: '1px', height: '20px', background: 'var(--glass-border)', margin: '0 8px' }}></div>
+                <div className="site-nav__divider" aria-hidden="true"></div>
 
                 {isAuth ? (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '15px' }}>
-                        <Link to="/perfil" 
-                            style={{ 
-                                textAlign: 'right', 
-                                display: 'flex', 
-                                flexDirection: 'column',
-                                textDecoration: 'none',
-                                padding: '4px 8px',
-                                borderRadius: 'var(--radius-sm)',
-                                transition: 'background 0.2s ease',
-                                cursor: 'pointer'
-                            }}
-                            onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255,255,255,0.05)'}
-                            onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-                        >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                {user?.avatar_url ? (
-                                    <img
-                                        src={user.avatar_url}
-                                        alt="Avatar"
-                                        style={{ width: '36px', height: '36px', borderRadius: '50%', objectFit: 'cover', border: '1px solid rgba(255,255,255,0.2)' }}
-                                    />
-                                ) : (
-                                    <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: 'rgba(255,255,255,0.08)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-main)', fontWeight: '700' }}>
-                                        {user?.full_name ? user.full_name[0].toUpperCase() : 'U'}
-                                    </div>
-                                )}
-                                <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--primary)' }}>
-                                        {user?.full_name || user?.email?.split('@')[0] || 'Usuario'}
-                                    </span>
-                                    <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                        {profileLoaded && (isContentAdmin ? '⚙️ Admin Contenido' : isTeacher ? '👨‍🏫 Docente' : '🎓 Estudiante')}
-                                    </span>
+                    <div className="site-nav__account">
+                        <Link to="/perfil" className="site-nav__profile" title={displayName}>
+                            {user?.avatar_url ? (
+                                <img src={user.avatar_url} alt="Avatar" className="site-nav__avatar" />
+                            ) : (
+                                <div className="site-nav__avatar site-nav__avatar--initial" aria-hidden="true">
+                                    {user?.full_name ? user.full_name[0].toUpperCase() : 'U'}
                                 </div>
+                            )}
+                            <div className="site-nav__identity">
+                                <span className="site-nav__name">{displayName}</span>
+                                <span className="site-nav__role-label">
+                                    {profileLoaded && (isContentAdmin ? '⚙️ Admin Contenido' : isTeacher ? '👨‍🏫 Docente' : '🎓 Estudiante')}
+                                </span>
                             </div>
                         </Link>
-                        <button
-                            onClick={handleLogout}
-                            style={{
-                                background: 'rgba(255,255,255,0.05)',
-                                border: '1px solid rgba(255,255,255,0.1)',
-                                color: 'var(--text-muted)',
-                                cursor: 'pointer',
-                                fontWeight: '500',
-                                padding: '6px 12px',
-                                borderRadius: '6px',
-                                fontSize: '0.8rem'
-                            }}
-                        >
+                        <button type="button" className="site-nav__logout" onClick={handleLogout}>
                             Cerrar Sesión
                         </button>
                     </div>
                 ) : (
                     <>
-                        <Link to="/login" style={{ color: 'var(--text-muted)', fontWeight: '500' }}>Ingresar</Link>
-                        <Link to="/registro" className="btn-primary" style={{
-                            padding: '8px 16px',
-                            fontSize: '0.85rem',
-                            textDecoration: 'none'
-                        }}>
+                        <Link to="/login" className="site-nav__link site-nav__login">Ingresar</Link>
+                        <Link to="/registro" className="btn-primary site-nav__register">
                             Registrarse
                         </Link>
                     </>
                 )}
 
                 {/* Status Indicator */}
-                <div
+                <button
+                    type="button"
                     onClick={() => toggleMode()}
-                    style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        background: isOffline ? 'rgba(234, 179, 8, 0.1)' : 'var(--bg-card)',
-                        padding: '4px 12px',
-                        borderRadius: '20px',
-                        border: `1px solid ${isOffline ? '#eab308' : 'var(--border-subtle)'}`,
-                        fontSize: '0.8rem',
-                        color: isOffline ? '#eab308' : 'var(--text-muted)',
-                        marginLeft: '8px',
-                        cursor: 'pointer'
-                    }}
+                    className={`site-nav__status${isOffline ? ' is-offline' : ''}`}
                     title={isOffline ? "Cambiar a Modo Online" : "Cambiar a Modo Offline"}
                 >
-                    <span style={{
-                        width: '8px',
-                        height: '8px',
-                        borderRadius: '50%',
-                        backgroundColor: isOffline ? '#eab308' : (isConnected === true ? '#22c55e' : (isConnected === false ? '#ef4444' : '#eab308')),
-                        boxShadow: (isConnected === true && !isOffline) ? '0 0 8px #22c55e' : 'none'
-                    }}></span>
+                    <span
+                        className="site-nav__status-dot"
+                        aria-hidden="true"
+                        style={{
+                            backgroundColor: isOffline ? '#eab308' : (isConnected === true ? '#22c55e' : (isConnected === false ? '#ef4444' : '#eab308')),
+                            boxShadow: (isConnected === true && !isOffline) ? '0 0 8px #22c55e' : 'none'
+                        }}
+                    ></span>
                     {isOffline ? 'Modo Offline ⚡' : (isConnected === true ? 'Online' : (isConnected === false ? 'Offline' : 'Conectando...'))}
-                </div>
+                </button>
             </nav>
         </header>
     );
